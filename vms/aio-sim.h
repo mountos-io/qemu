@@ -6,6 +6,11 @@
  * finishes it. The deadline depends only on the model settings and the request
  * order, so the guest sees the same completion times in every run.
  *
+ * Scope: requests that complete in the main AioContext under the BQL. The
+ * release runs in the thread that fires the virtual-clock timer, so devices on
+ * their own iothread are not supported. Drain releases every kept request, not
+ * only those of one backend, and waits for the host to finish them.
+ *
  * This work is licensed under the terms of the GNU GPL, version 2 or later.
  */
 

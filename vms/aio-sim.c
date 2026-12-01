@@ -67,7 +67,12 @@ static void arm_locked(void)
     }
 }
 
-/* Completes the first entry whose deadline is at or before limit. */
+/*
+ * Completes the first entry whose deadline is at or before limit. The entry
+ * leaves the queue under the lock before the wait, so two callers never
+ * complete the same request. The wait is required: a request the host has not
+ * finished must not complete early, or the guest would see host timing.
+ */
 static bool release_one(int64_t limit)
 {
     Entry *e;
@@ -79,12 +84,12 @@ static bool release_one(int64_t limit)
         qemu_mutex_unlock(&lock);
         return false;
     }
+    queue = g_list_remove(queue, e);
     qemu_mutex_unlock(&lock);
 
     AIO_WAIT_WHILE_UNLOCKED(NULL, !qatomic_load_acquire(&e->ready));
 
     qemu_mutex_lock(&lock);
-    queue = g_list_remove(queue, e);
     g_hash_table_remove(table, e->acb);
     qemu_mutex_unlock(&lock);
 

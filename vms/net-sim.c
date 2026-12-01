@@ -20,6 +20,9 @@ enum {
     MSG_DONE = 3,
     VERSION = 1,
     MAX_FRAME = 65536,
+    /* Per-slice limits keep DONE well inside its u32 length. */
+    MAX_SLICE_FRAMES = 4096,
+    MAX_SLICE_BYTES = 16 * 1024 * 1024,
 };
 
 typedef struct Rx {
@@ -45,6 +48,7 @@ static GQueue rx_queue = G_QUEUE_INIT;
 static GByteArray *tx_buf;
 static uint32_t tx_count;
 static uint64_t tx_seq;
+static uint64_t tx_dropped;
 
 static void put32(GByteArray *b, uint32_t v)
 {
@@ -205,7 +209,17 @@ ssize_t vms_net_tx(const struct iovec *iov, int iovcnt)
     size_t len = iov_size(iov, iovcnt);
     size_t off;
 
-    if (len > MAX_FRAME) {
+    /*
+     * Drop a frame over the limits and count it. The decision depends only on
+     * what the guest sent in the slice, so it is the same in every run.
+     */
+    if (len > MAX_FRAME || tx_count >= MAX_SLICE_FRAMES ||
+        tx_buf->len + 20 + len > MAX_SLICE_BYTES) {
+        tx_dropped++;
+        if (trace) {
+            fprintf(trace, "tx-drop t=%" PRId64 " len=%zu dropped=%" PRIu64
+                    "\n", now, len, tx_dropped);
+        }
         return len;
     }
     if (trace) {

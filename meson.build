@@ -3763,6 +3763,7 @@ subdir('tcg')
 subdir('fpu')
 subdir('plugins')
 subdir('ebpf')
+subdir('vms')
 
 if have_system
   subdir('hw')

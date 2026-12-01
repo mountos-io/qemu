@@ -21,6 +21,7 @@
 #include "qemu/iov.h"
 #include "qemu/error-report.h"
 #include "system/qtest.h"
+#include "vms/net-sim.h"
 
 /*
  * A hub broadcasts incoming packets to all its ports except the source port.
@@ -51,6 +52,9 @@ static ssize_t net_hub_receive(NetHub *hub, NetHubPort *source_port,
 {
     NetHubPort *port;
 
+    if (vms_net_owns(hub->id)) {
+        return vms_net_tx(&(struct iovec){ (void *)buf, len }, 1);
+    }
     QLIST_FOREACH(port, &hub->ports, next) {
         if (port == source_port) {
             continue;
@@ -67,6 +71,9 @@ static ssize_t net_hub_receive_iov(NetHub *hub, NetHubPort *source_port,
     NetHubPort *port;
     ssize_t len = iov_size(iov, iovcnt);
 
+    if (vms_net_owns(hub->id)) {
+        return vms_net_tx(iov, iovcnt);
+    }
     QLIST_FOREACH(port, &hub->ports, next) {
         if (port == source_port) {
             continue;
@@ -97,6 +104,9 @@ static bool net_hub_port_can_receive(NetClientState *nc)
     NetHubPort *src_port = DO_UPCAST(NetHubPort, nc, nc);
     NetHub *hub = src_port->hub;
 
+    if (vms_net_owns(hub->id)) {
+        return true;
+    }
     QLIST_FOREACH(port, &hub->ports, next) {
         if (port == src_port) {
             continue;
@@ -196,6 +206,7 @@ NetClientState *net_hub_add_port(int hub_id, const char *name,
     }
 
     port = net_hub_port_new(hub, name, hubpeer);
+    vms_net_attach(hub_id, &port->nc);
     return &port->nc;
 }
 

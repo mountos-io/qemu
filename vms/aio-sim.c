@@ -12,7 +12,7 @@
 #include "hw/core/cpu.h"
 #include "qemu/cutils.h"
 #include "qemu/error-report.h"
-#include "block/aio-wait.h"
+#include "qemu/aio-wait.h"
 #include "vms/aio-sim.h"
 
 /* Settings come from VMS_AIO_MODEL, for example "seed=1,base-ns=100000". */

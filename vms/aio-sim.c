@@ -9,6 +9,7 @@
 #include "qemu/main-loop.h"
 #include "qemu/thread.h"
 #include "qemu/atomic.h"
+#include "hw/core/cpu.h"
 #include "qemu/cutils.h"
 #include "qemu/error-report.h"
 #include "block/aio-wait.h"
@@ -76,6 +77,7 @@ static void arm_locked(void)
 static bool release_one(int64_t limit)
 {
     Entry *e;
+    bool waited;
 
     qemu_mutex_lock(&lock);
     e = queue ? queue->data : NULL;
@@ -87,6 +89,7 @@ static bool release_one(int64_t limit)
     queue = g_list_remove(queue, e);
     qemu_mutex_unlock(&lock);
 
+    waited = !qatomic_load_acquire(&e->ready);
     AIO_WAIT_WHILE_UNLOCKED(NULL, !qatomic_load_acquire(&e->ready));
 
     qemu_mutex_lock(&lock);
@@ -94,8 +97,8 @@ static bool release_one(int64_t limit)
     qemu_mutex_unlock(&lock);
 
     if (trace) {
-        fprintf(trace, "release seq=%" PRIu64 " now=%" PRId64 "\n", e->seq,
-                qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+        fprintf(trace, "release seq=%" PRIu64 " now=%" PRId64 " cpu=%d waited=%d\n", e->seq,
+                qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), current_cpu != NULL, waited);
         fflush(trace);
     }
     e->complete(e->acb);
@@ -199,7 +202,7 @@ static gpointer init_once(gpointer unused)
 {
     const char *text = getenv("VMS_AIO_MODEL");
 
-    if (text) {
+    if (text && *text) {
         parse_settings(text);
         qemu_mutex_init(&lock);
         table = g_hash_table_new(g_direct_hash, g_direct_equal);

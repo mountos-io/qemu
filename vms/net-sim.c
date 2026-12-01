@@ -104,12 +104,19 @@ static GByteArray *new_msg(void)
     return b;
 }
 
-static gint rx_cmp(gconstpointer a, gconstpointer b, gpointer unused)
+/*
+ * Inserts after every frame with the same or an earlier time, so frames with
+ * equal times keep the controller order. GO frames come in time order, so the
+ * walk from the tail is short.
+ */
+static void rx_insert(Rx *r)
 {
-    const Rx *x = a, *y = b;
+    GList *l = rx_queue.tail;
 
-    /* Equal times keep the controller order. */
-    return x->t < y->t ? -1 : x->t > y->t ? 1 : 0;
+    while (l && ((Rx *)l->data)->t > r->t) {
+        l = l->prev;
+    }
+    g_queue_insert_after(&rx_queue, l, r);
 }
 
 /* Reads one GO message. Sets the next slice end and queues its frames. */
@@ -144,7 +151,7 @@ static void read_go(void)
         r->src_seq = ldq_le_p(h + 12);
         r->len = len;
         read_full(r->buf, len);
-        g_queue_insert_sorted(&rx_queue, r, rx_cmp, NULL);
+        rx_insert(r);
     }
 }
 

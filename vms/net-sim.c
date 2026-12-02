@@ -12,12 +12,14 @@
 #include "qemu/error-report.h"
 #include "qapi/error.h"
 #include "hw/core/cpu.h"
+#include "system/runstate.h"
 #include "vms/net-sim.h"
 
 enum {
     MSG_HELLO = 1,
     MSG_GO = 2,
     MSG_DONE = 3,
+    MSG_BYE = 4,
     VERSION = 1,
     MAX_FRAME = 65536,
     /* Per-slice limits keep DONE well inside its u32 length. */
@@ -49,6 +51,8 @@ static GByteArray *tx_buf;
 static uint32_t tx_count;
 static uint64_t tx_seq;
 static uint64_t tx_dropped;
+static bool gone;
+static Notifier shutdown_note;
 
 static void put32(GByteArray *b, uint32_t v)
 {
@@ -155,6 +159,16 @@ static void read_go(void)
     }
 }
 
+/*
+ * True from the shutdown request on. The vCPU thread sets the request and the
+ * main thread clears it and calls the notifier, each with the BQL held, so
+ * code under the BQL sees the request or "gone".
+ */
+static bool cut(void)
+{
+    return gone || qemu_shutdown_requested_get();
+}
+
 static void arm_rx(void)
 {
     Rx *r = g_queue_peek_head(&rx_queue);
@@ -169,6 +183,9 @@ static void rx_fire(void *opaque)
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     Rx *r;
 
+    if (cut()) {
+        return;
+    }
     while ((r = g_queue_peek_head(&rx_queue)) && r->t <= now) {
         g_queue_pop_head(&rx_queue);
         if (trace) {
@@ -182,28 +199,86 @@ static void rx_fire(void *opaque)
     arm_rx();
 }
 
+/* Sends the frames of the slice that ends at "at" as DONE or BYE. */
+static void send_slice(int64_t at, uint8_t type)
+{
+    g_autoptr(GByteArray) msg = new_msg();
+
+    put64(msg, at);
+    put32(msg, tx_count);
+    g_byte_array_append(msg, tx_buf->data, tx_buf->len);
+    send_msg(msg, type);
+    g_byte_array_set_size(tx_buf, 0);
+    tx_count = 0;
+}
+
+/*
+ * Sends the last frames in a BYE for the open slice and stops the link. The
+ * cut is the shutdown request, not the BYE: from the request on, frames in
+ * both directions drop without a trace line (see cut()). Thus BYE holds the
+ * same frames and the same slice end on the barrier path and on the notifier
+ * path. "from" names the path for the log, outside the trace.
+ */
+static void say_bye(const char *from)
+{
+    Rx *r;
+
+    info_report("vms: BYE from the %s (vm=%u)", from, vm_id);
+    if (trace) {
+        fprintf(trace, "bye at=%" PRId64 " tx=%u\n", until, tx_count);
+        fflush(trace);
+    }
+    send_slice(until, MSG_BYE);
+    gone = true;
+    timer_del(barrier);
+    timer_del(rx_timer);
+    while ((r = g_queue_pop_head(&rx_queue))) {
+        g_free(r);
+    }
+}
+
+/*
+ * Runs in the main thread with the BQL held, so it does not overlap a
+ * barrier. The guest asks for the shutdown from the vCPU thread with the BQL
+ * held, and the main thread clears that request before it calls this. Thus
+ * the first slice end after the request sees the request or this notifier.
+ */
+static void shutdown_notify(Notifier *n, void *data)
+{
+    if (!gone) {
+        say_bye("shutdown notifier");
+    }
+}
+
 /*
  * Runs in the vCPU thread at the slice end. Sends the frames of the slice,
- * then waits for the next GO. The BQL stays held while it waits: a shutdown
- * in the main thread waits for the timer list to finish, so a release here
- * can deadlock. Nothing guest visible depends on the main loop in this mode.
+ * then waits for the next GO. After a shutdown request it sends BYE and does
+ * not wait.
+ *
+ * The BQL stays held while it waits. A release does not help: BYE prevents
+ * only the deadlock for a guest shutdown. A host shutdown (signal, monitor)
+ * can still come during the wait, and the main thread then waits for the
+ * timer list with the BQL held. A release also lets main loop handlers run
+ * at a host time while the guest is stopped. Nothing guest visible depends
+ * on the main loop in this mode.
  */
 static void barrier_fire(void *opaque)
 {
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-    g_autoptr(GByteArray) msg = new_msg();
 
+    if (gone) {
+        return;
+    }
+    if (qemu_shutdown_requested_get()) {
+        say_bye("barrier");
+        return;
+    }
     if (trace) {
         fprintf(trace, "barrier at=%" PRId64 " want=%" PRId64 " tx=%u cpu=%d\n",
                 now, until, tx_count, current_cpu != NULL);
         fflush(trace);
     }
-    put64(msg, now);
-    put32(msg, tx_count);
-    g_byte_array_append(msg, tx_buf->data, tx_buf->len);
-    send_msg(msg, MSG_DONE);
-    g_byte_array_set_size(tx_buf, 0);
-    tx_count = 0;
+    send_slice(now, MSG_DONE);
 
     read_go();
     arm_rx();
@@ -216,6 +291,9 @@ ssize_t vms_net_tx(const struct iovec *iov, int iovcnt)
     size_t len = iov_size(iov, iovcnt);
     size_t off;
 
+    if (cut()) {
+        return len;
+    }
     /*
      * Drop a frame over the limits and count it. The decision depends only on
      * what the guest sent in the slice, so it is the same in every run.
@@ -327,6 +405,8 @@ void vms_net_attach(int hub_id, NetClientState *port)
     tx_buf = g_byte_array_new();
     barrier = timer_new_ns(QEMU_CLOCK_VIRTUAL, barrier_fire, NULL);
     rx_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, rx_fire, NULL);
+    shutdown_note.notify = shutdown_notify;
+    qemu_register_shutdown_notifier(&shutdown_note);
     read_go();
     arm_rx();
     timer_mod_ns(barrier, until);

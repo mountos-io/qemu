@@ -18,6 +18,10 @@
  *     t_ns u64, src_vm u32, src_seq u64, len u32, bytes
  *   DONE (VM to controller): at_ns u64, n u32, then n times
  *     t_ns u64, seq u64, len u32, bytes
+ *   BYE (VM to controller): same body as DONE. The last message of a VM.
+ *     It replaces the DONE of the open slice after a shutdown request, so
+ *     frames sent before the poweroff reach the controller. From the request
+ *     on, the link drops frames in both directions.
  *
  * Rules: virtio-net needs ioeventfd=off and tx=timer, so that all sends and
  * receives occur in the vCPU thread. Use -icount with sleep=off.

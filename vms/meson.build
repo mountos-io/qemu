@@ -1,1 +1,1 @@
-system_ss.add(files('aio-sim.c', 'net-sim.c'))
+system_ss.add(files('aio-sim.c', 'icount-sim.c', 'net-sim.c'))

@@ -37,6 +37,7 @@
 #include "hw/core/cpu.h"
 #include "exec/icount.h"
 #include "system/cpu-timers-internal.h"
+#include "vms/icount-sim.h"
 
 /*
  * ICOUNT: Instruction Counter
@@ -351,6 +352,9 @@ void icount_start_warp_timer(void)
          * QEMU_CLOCK_VIRTUAL.
          */
         if (!icount_sleep) {
+            if (vms_icount_open_run()) {
+                return;
+            }
             /*
              * We never let VCPUs sleep in no sleep icount mode.
              * If there is a pending QEMU_CLOCK_VIRTUAL timer we just advance

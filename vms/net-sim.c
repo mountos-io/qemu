@@ -377,7 +377,11 @@ static void barrier_fire(void *opaque)
  */
 static void state_change(void *opaque, bool running, RunState state)
 {
-    if (trace) {
+    /*
+     * After BYE the VM is out of the run. The stop at shutdown comes at a
+     * host-timed point, so its clock value is not traced.
+     */
+    if (trace && !gone) {
         fprintf(trace, "%s now=%" PRId64 "\n", running ? "resume" : "pause",
                 qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
         fflush(trace);

@@ -1585,7 +1585,8 @@ static const AIOCBInfo blk_aio_em_aiocb_info = {
 static void blk_aio_complete(BlkAioEmAIOCB *acb)
 {
     if (acb->has_returned) {
-        if (vms_aio_hold(acb, (void (*)(void *))blk_aio_complete)) {
+        if (vms_aio_hold(acb, acb->rwco.ret)) {
+            blk_dec_in_flight(acb->rwco.blk);
             return;
         }
         acb->common.cb(acb->common.opaque, acb->rwco.ret);
@@ -1621,7 +1622,7 @@ static BlockAIOCB *blk_aio_prwv(BlockBackend *blk, int64_t offset,
     };
     acb->bytes = bytes;
     acb->has_returned = false;
-    vms_aio_submit(acb, bytes);
+    vms_aio_submit(acb, bytes, blk, cb, opaque);
 
     co = qemu_coroutine_create(co_entry, acb);
     aio_co_enter(qemu_get_current_aio_context(), co);

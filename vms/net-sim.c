@@ -13,6 +13,10 @@
 #include "qapi/error.h"
 #include "hw/core/cpu.h"
 #include "system/runstate.h"
+#include "migration/vmstate.h"
+#include "migration/qemu-file-types.h"
+#include "vms/aio-sim.h"
+#include "vms/icount-sim.h"
 #include "vms/net-sim.h"
 
 enum {
@@ -20,7 +24,11 @@ enum {
     MSG_GO = 2,
     MSG_DONE = 3,
     MSG_BYE = 4,
-    VERSION = 1,
+    MSG_SNAP = 5,
+    MSG_SNAPPED = 6,
+    MSG_RESTORE = 7,
+    VERSION = 2,
+    HELLO_RESTORE = 1,
     MAX_FRAME = 65536,
     /* Per-slice limits keep DONE well inside its u32 length. */
     MAX_SLICE_FRAMES = 4096,
@@ -52,7 +60,19 @@ static uint32_t tx_count;
 static uint64_t tx_seq;
 static uint64_t tx_dropped;
 static bool gone;
+static bool restore;
+static bool stopped;
 static Notifier shutdown_note;
+/* Frames the NIC queued because it could not take them, in queue order. */
+static GQueue nic_queue = G_QUEUE_INIT;
+
+/* A virtio-net tx timer kept while the VM is stopped. */
+typedef struct Park {
+    char *dev;
+    int queue;
+    int64_t expire;
+} Park;
+static GList *parks;
 
 static void put32(GByteArray *b, uint32_t v)
 {
@@ -123,20 +143,39 @@ static void rx_insert(Rx *r)
     g_queue_insert_after(&rx_queue, l, r);
 }
 
-/* Reads one GO message. Sets the next slice end and queues its frames. */
-static void read_go(void)
+/* Reads a message header. Returns the type, and the body length in *len. */
+static uint8_t read_head(uint32_t *len)
 {
-    uint8_t hdr[5 + 12];
+    uint8_t hdr[5];
+
+    read_full(hdr, sizeof(hdr));
+    *len = ldl_le_p(hdr);
+    if (*len < 1) {
+        error_report("vms: empty message from controller (vm=%u)", vm_id);
+        exit(1);
+    }
+    *len -= 1;
+    return hdr[4];
+}
+
+static void expect(uint8_t got, uint8_t want, uint32_t len, uint32_t min)
+{
+    if (got != want || len < min) {
+        error_report("vms: expected message type %u from controller, got "
+                     "type %u with %u bytes (vm=%u)", want, got, len, vm_id);
+        exit(1);
+    }
+}
+
+/* Reads the body of a GO. Sets the next slice end and queues its frames. */
+static void read_go_body(void)
+{
+    uint8_t hdr[12];
     uint32_t n;
 
     read_full(hdr, sizeof(hdr));
-    if (hdr[4] != MSG_GO) {
-        error_report("vms: expected GO from controller, got type %u (vm=%u)",
-                     hdr[4], vm_id);
-        exit(1);
-    }
-    until = ldq_le_p(hdr + 5);
-    n = ldl_le_p(hdr + 13);
+    until = ldq_le_p(hdr);
+    n = ldl_le_p(hdr + 8);
     for (uint32_t i = 0; i < n; i++) {
         uint8_t h[24];
         uint32_t len;
@@ -159,6 +198,14 @@ static void read_go(void)
     }
 }
 
+static void read_go(void)
+{
+    uint32_t len;
+
+    expect(read_head(&len), MSG_GO, len, 12);
+    read_go_body();
+}
+
 /*
  * True from the shutdown request on. The vCPU thread sets the request and the
  * main thread clears it and calls the notifier, each with the BQL held, so
@@ -178,6 +225,26 @@ static void arm_rx(void)
     }
 }
 
+/* The NIC took the first queued frame, or the queue was purged. */
+static void rx_sent(NetClientState *nc, ssize_t ret)
+{
+    g_free(g_queue_pop_head(&nic_queue));
+}
+
+/*
+ * Gives a frame to the NIC. When the NIC cannot take it now, the net layer
+ * queues it and the frame stays in nic_queue until rx_sent, so a snapshot
+ * can carry it.
+ */
+static void rx_give(Rx *r)
+{
+    if (qemu_send_packet_async(port_nc, r->buf, r->len, rx_sent)) {
+        g_free(r);
+    } else {
+        g_queue_push_tail(&nic_queue, r);
+    }
+}
+
 static void rx_fire(void *opaque)
 {
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
@@ -193,8 +260,7 @@ static void rx_fire(void *opaque)
                     PRIu64 " len=%u cpu=%d\n", r->t, now, r->src_vm,
                     r->src_seq, r->len, current_cpu != NULL);
         }
-        qemu_send_packet(port_nc, r->buf, r->len);
-        g_free(r);
+        rx_give(r);
     }
     arm_rx();
 }
@@ -265,6 +331,7 @@ static void shutdown_notify(Notifier *n, void *data)
 static void barrier_fire(void *opaque)
 {
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    uint32_t len;
 
     if (gone) {
         return;
@@ -280,9 +347,50 @@ static void barrier_fire(void *opaque)
     }
     send_slice(now, MSG_DONE);
 
-    read_go();
+    if (read_head(&len) == MSG_SNAP) {
+        g_autoptr(GByteArray) msg = new_msg();
+
+        put64(msg, tx_seq);
+        put64(msg, tx_dropped);
+        send_msg(msg, MSG_SNAPPED);
+        if (trace) {
+            fprintf(trace, "snap at=%" PRId64 " tx_seq=%" PRIu64
+                    " aio_kept=%u nic_queued=%u\n", now, tx_seq,
+                    vms_aio_pending(), g_queue_get_length(&nic_queue));
+            fflush(trace);
+        }
+        stopped = true;
+        vms_icount_hold(true);
+        vm_stop(RUN_STATE_PAUSED);
+        return;
+    }
+    expect(MSG_GO, MSG_GO, len, 12);
+    read_go_body();
     arm_rx();
     timer_mod_ns(barrier, until);
+}
+
+/*
+ * Runs in the main thread with the BQL held. After a stop for a snapshot,
+ * the GO of the next slice is read at the start, so the slice starts at the
+ * same instruction and virtual time as it would without the stop.
+ */
+static void state_change(void *opaque, bool running, RunState state)
+{
+    if (trace) {
+        fprintf(trace, "%s now=%" PRId64 "\n", running ? "resume" : "pause",
+                qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+        fflush(trace);
+    }
+    if (running) {
+        vms_icount_hold(false);
+    }
+    if (running && stopped && !gone) {
+        stopped = false;
+        read_go();
+        arm_rx();
+        timer_mod_ns(barrier, until);
+    }
 }
 
 ssize_t vms_net_tx(const struct iovec *iov, int iovcnt)
@@ -321,6 +429,138 @@ ssize_t vms_net_tx(const struct iovec *iov, int iovcnt)
     return len;
 }
 
+void vms_net_tx_park(DeviceState *dev, int queue, QEMUTimer *t)
+{
+    Park *p;
+
+    if (!enabled || runstate_is_running() || !timer_pending(t)) {
+        return;
+    }
+    p = g_new0(Park, 1);
+    p->dev = object_get_canonical_path(OBJECT(dev));
+    p->queue = queue;
+    p->expire = timer_expire_time_ns(t);
+    parks = g_list_append(parks, p);
+}
+
+int64_t vms_net_tx_resume(DeviceState *dev, int queue, int64_t dflt)
+{
+    g_autofree char *path = NULL;
+
+    if (!enabled || !parks) {
+        return dflt;
+    }
+    path = object_get_canonical_path(OBJECT(dev));
+    for (GList *l = parks; l; l = l->next) {
+        Park *p = l->data;
+
+        if (p->queue == queue && !strcmp(p->dev, path)) {
+            dflt = p->expire;
+            parks = g_list_delete_link(parks, l);
+            g_free(p->dev);
+            g_free(p);
+            break;
+        }
+    }
+    return dflt;
+}
+
+/*
+ * Snapshot record: parks count u32, then per park device path (u32 length
+ * and bytes), queue u32, expire u64; then NIC queue count u32, then per frame
+ * len u32 and bytes. The link counters are not in it: the controller gives
+ * them back in RESTORE.
+ */
+static bool state_save(QEMUFile *f, void *pv, size_t size,
+                       const VMStateField *field, JSONWriter *vmdesc,
+                       Error **errp)
+{
+    qemu_put_be32(f, g_list_length(parks));
+    for (GList *l = parks; l; l = l->next) {
+        Park *p = l->data;
+
+        qemu_put_be32(f, strlen(p->dev));
+        qemu_put_buffer(f, (uint8_t *)p->dev, strlen(p->dev));
+        qemu_put_be32(f, p->queue);
+        qemu_put_be64(f, p->expire);
+    }
+    qemu_put_be32(f, g_queue_get_length(&nic_queue));
+    for (GList *l = nic_queue.head; l; l = l->next) {
+        Rx *r = l->data;
+
+        qemu_put_be32(f, r->len);
+        qemu_put_buffer(f, r->buf, r->len);
+    }
+    if (trace) {
+        fprintf(trace, "save tx_parked=%u nic_queued=%u\n",
+                g_list_length(parks), g_queue_get_length(&nic_queue));
+        fflush(trace);
+    }
+    return true;
+}
+
+static bool state_load(QEMUFile *f, void *pv, size_t size,
+                       const VMStateField *field, Error **errp)
+{
+    uint32_t n = qemu_get_be32(f);
+
+    for (uint32_t i = 0; i < n; i++) {
+        Park *p = g_new0(Park, 1);
+        uint32_t len = qemu_get_be32(f);
+
+        if (len > 4096) {
+            g_free(p);
+            error_setg(errp, "vms: device path of %u bytes in snapshot", len);
+            return false;
+        }
+        p->dev = g_malloc0(len + 1);
+        qemu_get_buffer(f, (uint8_t *)p->dev, len);
+        p->queue = qemu_get_be32(f);
+        p->expire = qemu_get_be64(f);
+        parks = g_list_append(parks, p);
+    }
+    n = qemu_get_be32(f);
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t len = qemu_get_be32(f);
+        Rx *r;
+
+        if (len > MAX_FRAME) {
+            error_setg(errp, "vms: NIC frame of %u bytes in snapshot", len);
+            return false;
+        }
+        r = g_malloc0(sizeof(*r) + len);
+        r->len = len;
+        qemu_get_buffer(f, r->buf, len);
+        rx_give(r);
+    }
+    if (trace) {
+        fprintf(trace, "load tx_parked=%u nic_queued=%u\n",
+                g_list_length(parks), g_queue_get_length(&nic_queue));
+        fflush(trace);
+    }
+    return true;
+}
+
+static const VMStateInfo state_info = {
+    .name = "vms-net-state",
+    .load = state_load,
+    .save = state_save,
+};
+
+static const VMStateDescription vmstate_net = {
+    .name = "vms-net",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        {
+            .name = "state",
+            .info = &state_info,
+            .flags = VMS_SINGLE,
+        },
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static void parse_settings(const char *text)
 {
     g_auto(GStrv) parts = g_strsplit(text, ",", -1);
@@ -341,7 +581,9 @@ static void parse_settings(const char *text)
             error_report("vms: bad VMS_NET number '%s'", *p);
             exit(1);
         }
-        if (!strcmp(kv[0], "vm")) {
+        if (!strcmp(kv[0], "restore")) {
+            restore = v;
+        } else if (!strcmp(kv[0], "vm")) {
             vm_id = v;
         } else if (!strcmp(kv[0], "hub")) {
             hub = v;
@@ -366,6 +608,8 @@ static gpointer init_once(gpointer unused)
             trace = fopen(getenv("VMS_NET_TRACE"), "w");
         }
         enabled = true;
+        vmstate_register(NULL, 0, &vmstate_net, &enabled);
+        qemu_add_vm_change_state_handler(state_change, NULL);
     }
     return NULL;
 }
@@ -400,7 +644,21 @@ void vms_net_attach(int hub_id, NetClientState *port)
     put32(msg, vm_id);
     g_byte_array_append(msg, (uint8_t[]){ VERSION, 0 }, 2);
     g_byte_array_append(msg, mac, sizeof(mac));
+    g_byte_array_append(msg, (uint8_t[]){ restore ? HELLO_RESTORE : 0 }, 1);
     send_msg(msg, MSG_HELLO);
+    if (restore) {
+        uint8_t body[16];
+        uint32_t len;
+
+        expect(read_head(&len), MSG_RESTORE, len, sizeof(body));
+        read_full(body, sizeof(body));
+        tx_seq = ldq_le_p(body);
+        tx_dropped = ldq_le_p(body + 8);
+        if (trace) {
+            fprintf(trace, "restore tx_seq=%" PRIu64 " tx_dropped=%" PRIu64
+                    "\n", tx_seq, tx_dropped);
+        }
+    }
 
     tx_buf = g_byte_array_new();
     barrier = timer_new_ns(QEMU_CLOCK_VIRTUAL, barrier_fire, NULL);

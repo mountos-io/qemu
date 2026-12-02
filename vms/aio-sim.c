@@ -9,10 +9,22 @@
 #include "qemu/main-loop.h"
 #include "qemu/thread.h"
 #include "qemu/atomic.h"
+#include "qemu/module.h"
+#include "qemu/aiocb.h"
 #include "hw/core/cpu.h"
 #include "qemu/cutils.h"
 #include "qemu/error-report.h"
+#include "qapi/error.h"
 #include "qemu/aio-wait.h"
+#include "qom/object.h"
+#include "system/block-backend.h"
+#include "system/dma.h"
+#include "system/runstate.h"
+#include "migration/vmstate.h"
+#include "migration/qemu-file-types.h"
+#include "hw/virtio/virtio.h"
+#include "hw/virtio/virtio-blk.h"
+#include "standard-headers/linux/virtio_blk.h"
 #include "vms/aio-sim.h"
 
 /* Settings come from VMS_AIO_MODEL, for example "seed=1,base-ns=100000". */
@@ -23,12 +35,27 @@ typedef struct VmsAioModel {
     uint64_t jitter_ns;
 } VmsAioModel;
 
+/*
+ * A kept request. "acb" is set for a request of this process: the release
+ * calls cb(opaque, ret) and drops the acb. "acb" is NULL for a request that
+ * came in a snapshot: its host part is done, and the release does only the
+ * guest-visible part of a virtio-blk completion (status byte, used element,
+ * notify) from the fields below.
+ */
 typedef struct Entry {
     void *acb;
-    void (*complete)(void *acb);
+    BlockBackend *blk;
+    void (*cb)(void *opaque, int ret);
+    void *opaque;
+    int ret;
     int64_t deadline;
     uint64_t seq;
     bool ready;
+    VirtIODevice *vdev;
+    VirtQueue *vq;
+    uint32_t head;
+    uint32_t in_len;
+    uint64_t status_addr;
 } Entry;
 
 static VmsAioModel settings;
@@ -60,12 +87,32 @@ static gint entry_cmp(gconstpointer a, gconstpointer b)
     return x->seq < y->seq ? -1 : 1;
 }
 
-/* Caller holds the lock. */
+static void fire(void *opaque);
+
+/*
+ * Caller holds the lock. The timer is made at first use: the settings are
+ * read at startup, before the clocks exist.
+ */
 static void arm_locked(void)
 {
+    if (!timer) {
+        timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, fire, NULL);
+    }
     if (queue) {
         timer_mod(timer, ((Entry *)queue->data)->deadline);
     }
+}
+
+/* The guest-visible part of a virtio-blk completion, for a restored entry. */
+static void complete_restored(Entry *e)
+{
+    uint8_t status = e->ret ? VIRTIO_BLK_S_IOERR : VIRTIO_BLK_S_OK;
+    VirtQueueElement elem = { .index = e->head, .ndescs = 1 };
+
+    dma_memory_write(e->vdev->dma_as, e->status_addr, &status, 1,
+                     MEMTXATTRS_UNSPECIFIED);
+    virtqueue_push(e->vq, &elem, e->in_len);
+    virtio_notify(e->vdev, e->vq);
 }
 
 /*
@@ -92,16 +139,23 @@ static bool release_one(int64_t limit)
     waited = !qatomic_load_acquire(&e->ready);
     AIO_WAIT_WHILE_UNLOCKED(NULL, !qatomic_load_acquire(&e->ready));
 
-    qemu_mutex_lock(&lock);
-    g_hash_table_remove(table, e->acb);
-    qemu_mutex_unlock(&lock);
+    if (e->acb) {
+        qemu_mutex_lock(&lock);
+        g_hash_table_remove(table, e->acb);
+        qemu_mutex_unlock(&lock);
+    }
 
     if (trace) {
         fprintf(trace, "release seq=%" PRIu64 " now=%" PRId64 " cpu=%d waited=%d\n", e->seq,
                 qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), current_cpu != NULL, waited);
         fflush(trace);
     }
-    e->complete(e->acb);
+    if (e->acb) {
+        e->cb(e->opaque, e->ret);
+        qemu_aio_unref(e->acb);
+    } else {
+        complete_restored(e);
+    }
     g_free(e);
     return true;
 }
@@ -112,7 +166,8 @@ static void fire(void *opaque)
     }
 }
 
-void vms_aio_submit(void *acb, int64_t bytes)
+void vms_aio_submit(void *acb, int64_t bytes, BlockBackend *blk,
+                    void (*cb)(void *opaque, int ret), void *opaque)
 {
     Entry *e;
     uint64_t lat;
@@ -124,6 +179,9 @@ void vms_aio_submit(void *acb, int64_t bytes)
     e = g_new0(Entry, 1);
     qemu_mutex_lock(&lock);
     e->acb = acb;
+    e->blk = blk;
+    e->cb = cb;
+    e->opaque = opaque;
     e->seq = next_seq++;
     lat = model->base_ns + model->per_kib_ns * (uint64_t)(bytes >> 10);
     if (model->jitter_ns) {
@@ -140,7 +198,7 @@ void vms_aio_submit(void *acb, int64_t bytes)
     qemu_mutex_unlock(&lock);
 }
 
-bool vms_aio_hold(void *acb, void (*complete)(void *acb))
+bool vms_aio_hold(void *acb, int ret)
 {
     Entry *e;
 
@@ -154,21 +212,210 @@ bool vms_aio_hold(void *acb, void (*complete)(void *acb))
         qemu_mutex_unlock(&lock);
         return false;
     }
-    e->complete = complete;
+    e->ret = ret;
     qemu_mutex_unlock(&lock);
     qatomic_store_release(&e->ready, true);
     aio_wait_kick();
     return true;
 }
 
+/*
+ * While the VM is stopped, kept requests stay in the queue with their
+ * deadlines. The virtual clock does not move while stopped, so they complete
+ * at the same virtual time as in a run without the stop, and a snapshot
+ * carries them.
+ */
 void vms_aio_drain(void)
 {
     g_once(&once, init_once, NULL);
-    if (!model) {
+    if (!model || !runstate_is_running()) {
         return;
     }
     while (release_one(INT64_MAX)) {
     }
+}
+
+unsigned vms_aio_pending(void)
+{
+    unsigned n;
+
+    g_once(&once, init_once, NULL);
+    if (!model) {
+        return 0;
+    }
+    qemu_mutex_lock(&lock);
+    n = g_list_length(queue);
+    qemu_mutex_unlock(&lock);
+    return n;
+}
+
+/*
+ * Snapshot record of the queue: next_seq u64, count u32, then per entry in
+ * queue order: seq u64, deadline u64, ret u32, device path (u32 length and
+ * bytes), queue index u32, head u32, in_len u32, status address u64.
+ * Only virtio-blk requests without merging (request-merging=off) on a split
+ * ring are supported. Save fails for any other request, or for a request the
+ * host has not finished (stop drains them, so this does not occur after a
+ * stop).
+ */
+static bool save_entry(QEMUFile *f, Entry *e, Error **errp)
+{
+    DeviceState *dev = blk_get_attached_dev(e->blk);
+    VirtIOBlockReq *req = e->opaque;
+    VirtQueueElement *elem;
+    g_autofree char *path = NULL;
+    uint64_t last = 0;
+
+    if (!e->acb) {
+        error_setg(errp, "vms: request seq=%" PRIu64 " came from a snapshot "
+                   "and is still kept; save of a restored entry is not "
+                   "supported", e->seq);
+        return false;
+    }
+    if (!qatomic_load_acquire(&e->ready)) {
+        error_setg(errp, "vms: request seq=%" PRIu64 " is not finished on the "
+                   "host", e->seq);
+        return false;
+    }
+    if (!dev || !object_dynamic_cast(OBJECT(dev), TYPE_VIRTIO_BLK) ||
+        req->mr_next ||
+        virtio_vdev_has_feature(VIRTIO_DEVICE(dev), VIRTIO_F_RING_PACKED) ||
+        virtio_vdev_has_feature(VIRTIO_DEVICE(dev), VIRTIO_F_IN_ORDER)) {
+        error_setg(errp, "vms: request seq=%" PRIu64 " is not a single "
+                   "virtio-blk request on a split ring", e->seq);
+        return false;
+    }
+    elem = &req->elem;
+    /* The status byte is the last byte of the device-writable buffers. */
+    for (unsigned i = 0; i + 1 < elem->in_num; i++) {
+        last += elem->in_sg[i].iov_len;
+    }
+    path = object_get_canonical_path(OBJECT(dev));
+    qemu_put_be64(f, e->seq);
+    qemu_put_be64(f, e->deadline);
+    qemu_put_be32(f, e->ret);
+    qemu_put_be32(f, strlen(path));
+    qemu_put_buffer(f, (uint8_t *)path, strlen(path));
+    qemu_put_be32(f, virtio_get_queue_index(req->vq));
+    qemu_put_be32(f, elem->index);
+    qemu_put_be32(f, req->in_len);
+    qemu_put_be64(f, elem->in_addr[elem->in_num - 1] + req->in_len - last - 1);
+    return true;
+}
+
+static bool queue_save(QEMUFile *f, void *pv, size_t size,
+                       const VMStateField *field, JSONWriter *vmdesc,
+                       Error **errp)
+{
+    bool skip = getenv("VMS_AIO_SAVE_SKIP") != NULL;
+    unsigned n = 0;
+
+    qemu_mutex_lock(&lock);
+    if (!skip) {
+        n = g_list_length(queue);
+    }
+    qemu_put_be64(f, next_seq);
+    qemu_put_be32(f, n);
+    for (GList *l = queue; l && n; l = l->next) {
+        if (!save_entry(f, l->data, errp)) {
+            qemu_mutex_unlock(&lock);
+            return false;
+        }
+    }
+    qemu_mutex_unlock(&lock);
+    if (trace) {
+        fprintf(trace, "save now=%" PRId64 " next_seq=%" PRIu64 " kept=%u%s\n",
+                qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), next_seq, n,
+                skip ? " skipped" : "");
+        fflush(trace);
+    }
+    return true;
+}
+
+static bool queue_load(QEMUFile *f, void *pv, size_t size,
+                       const VMStateField *field, Error **errp)
+{
+    unsigned n;
+
+    g_once(&once, init_once, NULL);
+    if (!model) {
+        error_setg(errp, "vms: snapshot has kept requests, set VMS_AIO_MODEL");
+        return false;
+    }
+    qemu_mutex_lock(&lock);
+    next_seq = qemu_get_be64(f);
+    n = qemu_get_be32(f);
+    for (unsigned i = 0; i < n; i++) {
+        Entry *e = g_new0(Entry, 1);
+        uint32_t len, qidx;
+        g_autofree char *path = NULL;
+        Object *obj;
+
+        e->seq = qemu_get_be64(f);
+        e->deadline = qemu_get_be64(f);
+        e->ret = (int32_t)qemu_get_be32(f);
+        len = qemu_get_be32(f);
+        if (len > 4096) {
+            error_setg(errp, "vms: device path of %u bytes in snapshot", len);
+            goto fail;
+        }
+        path = g_malloc0(len + 1);
+        qemu_get_buffer(f, (uint8_t *)path, len);
+        qidx = qemu_get_be32(f);
+        e->head = qemu_get_be32(f);
+        e->in_len = qemu_get_be32(f);
+        e->status_addr = qemu_get_be64(f);
+        obj = object_resolve_path_type(path, TYPE_VIRTIO_BLK, NULL);
+        if (!obj || qidx >= VIRTIO_QUEUE_MAX ||
+            !virtio_queue_get_num(VIRTIO_DEVICE(obj), qidx)) {
+            error_setg(errp, "vms: no virtio-blk queue %u at '%s'", qidx, path);
+            goto fail;
+        }
+        e->vdev = VIRTIO_DEVICE(obj);
+        e->vq = virtio_get_queue(e->vdev, qidx);
+        e->ready = true;
+        queue = g_list_insert_sorted(queue, e, entry_cmp);
+        continue;
+fail:
+        g_free(e);
+        qemu_mutex_unlock(&lock);
+        return false;
+    }
+    arm_locked();
+    qemu_mutex_unlock(&lock);
+    if (trace) {
+        fprintf(trace, "load next_seq=%" PRIu64 " kept=%u\n", next_seq, n);
+        fflush(trace);
+    }
+    return true;
+}
+
+static const VMStateInfo queue_info = {
+    .name = "vms-aio-queue",
+    .load = queue_load,
+    .save = queue_save,
+};
+
+static const VMStateDescription vmstate_aio = {
+    .name = "vms-aio",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        {
+            .name = "queue",
+            .info = &queue_info,
+            .flags = VMS_SINGLE,
+        },
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+/* Marks stop and start in the trace, so a check can find work while stopped. */
+static void state_change(void *opaque, bool running, RunState state)
+{
+    fprintf(trace, "%s now=%" PRId64 "\n", running ? "resume" : "pause",
+            qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+    fflush(trace);
 }
 
 static void parse_settings(const char *text)
@@ -206,7 +453,6 @@ static gpointer init_once(gpointer unused)
         parse_settings(text);
         qemu_mutex_init(&lock);
         table = g_hash_table_new(g_direct_hash, g_direct_equal);
-        timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, fire, NULL);
         if (getenv("VMS_AIO_TRACE")) {
             trace = fopen(getenv("VMS_AIO_TRACE"), "w");
         }
@@ -214,3 +460,19 @@ static gpointer init_once(gpointer unused)
     }
     return NULL;
 }
+
+/*
+ * The section must exist before an incoming snapshot loads, so it is
+ * registered at startup, not at the first request.
+ */
+static void register_state(void)
+{
+    g_once(&once, init_once, NULL);
+    if (model) {
+        vmstate_register(NULL, 0, &vmstate_aio, &settings);
+        if (trace) {
+            qemu_add_vm_change_state_handler(state_change, NULL);
+        }
+    }
+}
+migration_init(register_state);

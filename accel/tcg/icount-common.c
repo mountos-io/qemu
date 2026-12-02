@@ -352,7 +352,7 @@ void icount_start_warp_timer(void)
          * QEMU_CLOCK_VIRTUAL.
          */
         if (!icount_sleep) {
-            if (vms_icount_open_run()) {
+            if (vms_icount_no_warp()) {
                 return;
             }
             /*

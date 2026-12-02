@@ -11,17 +11,31 @@
  * VMS_NET="sock=<path>,vm=<id>,hub=<hub id>". VMS_NET_TRACE=<path> writes a
  * trace of each barrier, sent frame and received frame.
  *
+ * VMS_NET keys: sock=<path>, vm=<id>, hub=<hub id>, restore=1 for a VM that
+ * starts from a snapshot (-incoming).
+ *
  * Messages, little endian, each "u32 len | u8 type | body" (len counts type
- * and body):
- *   HELLO (VM to controller): vm u32, version u16, mac[6]
+ * and body). Protocol version 2:
+ *   HELLO (VM to controller): vm u32, version u16, mac[6], flags u8
+ *     (bit 0: restore)
+ *   RESTORE (controller to VM, only after a HELLO with restore): tx_seq u64,
+ *     tx_dropped u64. Sets the link counters of the snapshot slice end.
  *   GO (controller to VM): until_ns u64, n u32, then n times
  *     t_ns u64, src_vm u32, src_seq u64, len u32, bytes
  *   DONE (VM to controller): at_ns u64, n u32, then n times
  *     t_ns u64, seq u64, len u32, bytes
+ *   SNAP (controller to VM, empty, in place of a GO): stop at this slice end
+ *     for a snapshot. The VM sends SNAPPED and stops at the same instruction.
+ *     At the next start it reads the GO of the next slice.
+ *   SNAPPED (VM to controller): tx_seq u64, tx_dropped u64.
  *   BYE (VM to controller): same body as DONE. The last message of a VM.
  *     It replaces the DONE of the open slice after a shutdown request, so
  *     frames sent before the poweroff reach the controller. From the request
  *     on, the link drops frames in both directions.
+ *
+ * Snapshot: section "vms-net" holds the virtio-net tx timers kept at the stop
+ * and the frames queued in the NIC. Pending controller frames and the link
+ * counters stay with the controller.
  *
  * Rules: virtio-net needs ioeventfd=off and tx=timer, so that all sends and
  * receives occur in the vCPU thread. Use -icount with sleep=off.
@@ -42,5 +56,17 @@ void vms_net_attach(int hub_id, NetClientState *port);
 
 /* Keeps a frame the guest sent until the next slice end. Returns its size. */
 ssize_t vms_net_tx(const struct iovec *iov, int iovcnt);
+
+/*
+ * virtio-net tx timer of a queue at a device stop. With VMS_NET set and the
+ * VM stopped, keeps the expire time of a pending timer.
+ */
+void vms_net_tx_park(DeviceState *dev, int queue, QEMUTimer *t);
+
+/*
+ * Expire time for the tx timer at a device start: the kept time, so a stop
+ * does not move the flush, or dflt when none is kept.
+ */
+int64_t vms_net_tx_resume(DeviceState *dev, int queue, int64_t dflt);
 
 #endif

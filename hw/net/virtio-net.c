@@ -48,6 +48,7 @@
 #include "net_rx_pkt.h"
 #include "hw/virtio/vhost.h"
 #include "system/qtest.h"
+#include "vms/net-sim.h"
 
 #define VIRTIO_NET_VM_VERSION    11
 
@@ -434,13 +435,14 @@ static int virtio_net_set_status(struct VirtIODevice *vdev, uint8_t status)
 
         if (queue_started) {
             if (q->tx_timer) {
-                timer_mod(q->tx_timer,
-                               qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + n->tx_timeout);
+                timer_mod(q->tx_timer, vms_net_tx_resume(DEVICE(n), i,
+                               qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + n->tx_timeout));
             } else {
                 replay_bh_schedule_event(q->tx_bh);
             }
         } else {
             if (q->tx_timer) {
+                vms_net_tx_park(DEVICE(n), i, q->tx_timer);
                 timer_del(q->tx_timer);
             } else {
                 qemu_bh_cancel(q->tx_bh);

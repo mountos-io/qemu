@@ -167,27 +167,50 @@ static void expect(uint8_t got, uint8_t want, uint32_t len, uint32_t min)
     }
 }
 
-/* Reads the body of a GO. Sets the next slice end and queues its frames. */
-static void read_go_body(void)
+static void bad_go(uint32_t len)
+{
+    error_report("vms: GO body of %u bytes does not match its frames (vm=%u)",
+                 len, vm_id);
+    exit(1);
+}
+
+/*
+ * Reads the GO body of "left" bytes. Sets the next slice end and queues its
+ * frames. The frames must use the body exactly, else the stream is out of
+ * step with the controller.
+ */
+static void read_go_body(uint32_t left)
 {
     uint8_t hdr[12];
     uint32_t n;
 
     read_full(hdr, sizeof(hdr));
+    left -= sizeof(hdr);
     until = ldq_le_p(hdr);
     n = ldl_le_p(hdr + 8);
+    if (n > left / 24) {
+        bad_go(left);
+    }
     for (uint32_t i = 0; i < n; i++) {
         uint8_t h[24];
         uint32_t len;
         Rx *r;
 
+        if (left < sizeof(h)) {
+            bad_go(left);
+        }
         read_full(h, sizeof(h));
+        left -= sizeof(h);
         len = ldl_le_p(h + 20);
         if (len > MAX_FRAME) {
             error_report("vms: frame of %u bytes from controller (vm=%u)",
                          len, vm_id);
             exit(1);
         }
+        if (len > left) {
+            bad_go(left);
+        }
+        left -= len;
         r = g_malloc(sizeof(*r) + len);
         r->t = ldq_le_p(h);
         r->src_vm = ldl_le_p(h + 8);
@@ -196,6 +219,9 @@ static void read_go_body(void)
         read_full(r->buf, len);
         rx_insert(r);
     }
+    if (left) {
+        bad_go(left);
+    }
 }
 
 static void read_go(void)
@@ -203,7 +229,7 @@ static void read_go(void)
     uint32_t len;
 
     expect(read_head(&len), MSG_GO, len, 12);
-    read_go_body();
+    read_go_body(len);
 }
 
 /*
@@ -332,6 +358,7 @@ static void barrier_fire(void *opaque)
 {
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     uint32_t len;
+    uint8_t type;
 
     if (gone) {
         return;
@@ -347,9 +374,15 @@ static void barrier_fire(void *opaque)
     }
     send_slice(now, MSG_DONE);
 
-    if (read_head(&len) == MSG_SNAP) {
+    type = read_head(&len);
+    if (type == MSG_SNAP) {
         g_autoptr(GByteArray) msg = new_msg();
 
+        if (len) {
+            error_report("vms: SNAP with a body of %u bytes (vm=%u)", len,
+                         vm_id);
+            exit(1);
+        }
         put64(msg, tx_seq);
         put64(msg, tx_dropped);
         send_msg(msg, MSG_SNAPPED);
@@ -364,8 +397,8 @@ static void barrier_fire(void *opaque)
         vm_stop(RUN_STATE_PAUSED);
         return;
     }
-    expect(MSG_GO, MSG_GO, len, 12);
-    read_go_body();
+    expect(type, MSG_GO, len, 12);
+    read_go_body(len);
     arm_rx();
     timer_mod_ns(barrier, until);
 }

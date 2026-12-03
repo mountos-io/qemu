@@ -25,17 +25,19 @@
  *   DONE (VM to controller): at_ns u64, n u32, then n times
  *     t_ns u64, seq u64, len u32, bytes
  *   SNAP (controller to VM, empty, in place of a GO): stop at this slice end
- *     for a snapshot. The VM sends SNAPPED and stops at the same instruction.
- *     At the next start it reads the GO of the next slice.
- *   SNAPPED (VM to controller): tx_seq u64, tx_dropped u64.
+ *     for a snapshot. The VM stops at the same instruction and then sends
+ *     SNAPPED. At the next start it reads the GO of the next slice.
+ *   SNAPPED (VM to controller): tx_seq u64, tx_dropped u64, with the frames
+ *     that timers due at the slice end sent after the DONE. Those frames go
+ *     in the DONE of the next slice.
  *   BYE (VM to controller): same body as DONE. The last message of a VM.
  *     It replaces the DONE of the open slice after a shutdown request, so
  *     frames sent before the poweroff reach the controller. From the request
  *     on, the link drops frames in both directions.
  *
- * Snapshot: section "vms-net" holds the virtio-net tx timers kept at the stop
- * and the frames queued in the NIC. Pending controller frames and the link
- * counters stay with the controller.
+ * Snapshot: section "vms-net" holds the virtio-net tx timers kept at the stop,
+ * the frames queued in the NIC and the frames sent after the last DONE.
+ * Pending controller frames and the link counters stay with the controller.
  *
  * Rules: virtio-net needs ioeventfd=off and tx=timer, so that all sends and
  * receives occur in the vCPU thread. Use -icount with sleep=off.

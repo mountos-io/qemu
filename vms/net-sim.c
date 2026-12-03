@@ -62,6 +62,9 @@ static uint64_t tx_dropped;
 static bool gone;
 static bool restore;
 static bool stopped;
+/* A SNAP stopped the VM at this slice end; SNAPPED goes out at the stop. */
+static bool snapping;
+static int64_t snap_at;
 static Notifier shutdown_note;
 /* Frames the NIC queued because it could not take them, in queue order. */
 static GQueue nic_queue = G_QUEUE_INIT;
@@ -376,22 +379,18 @@ static void barrier_fire(void *opaque)
 
     type = read_head(&len);
     if (type == MSG_SNAP) {
-        g_autoptr(GByteArray) msg = new_msg();
-
         if (len) {
             error_report("vms: SNAP with a body of %u bytes (vm=%u)", len,
                          vm_id);
             exit(1);
         }
-        put64(msg, tx_seq);
-        put64(msg, tx_dropped);
-        send_msg(msg, MSG_SNAPPED);
-        if (trace) {
-            fprintf(trace, "snap at=%" PRId64 " tx_seq=%" PRIu64
-                    " aio_kept=%u nic_queued=%u\n", now, tx_seq,
-                    vms_aio_pending(), g_queue_get_length(&nic_queue));
-            fflush(trace);
-        }
+        /*
+         * vm_stop from the vCPU thread is a request. Timers due at this slice
+         * end after the barrier still run, and a tx timer among them can send
+         * a frame. Thus SNAPPED waits for the stop (state_change).
+         */
+        snapping = true;
+        snap_at = now;
         stopped = true;
         vms_icount_hold(true);
         vm_stop(RUN_STATE_PAUSED);
@@ -410,6 +409,21 @@ static void barrier_fire(void *opaque)
  */
 static void state_change(void *opaque, bool running, RunState state)
 {
+    if (!running && snapping) {
+        g_autoptr(GByteArray) msg = new_msg();
+
+        snapping = false;
+        put64(msg, tx_seq);
+        put64(msg, tx_dropped);
+        send_msg(msg, MSG_SNAPPED);
+        if (trace) {
+            fprintf(trace, "snap at=%" PRId64 " tx_seq=%" PRIu64
+                    " aio_kept=%u nic_queued=%u tx=%u\n", snap_at, tx_seq,
+                    vms_aio_pending(), g_queue_get_length(&nic_queue),
+                    tx_count);
+            fflush(trace);
+        }
+    }
     /*
      * After BYE the VM is out of the run. The stop at shutdown comes at a
      * host-timed point, so its clock value is not traced.
@@ -505,8 +519,9 @@ int64_t vms_net_tx_resume(DeviceState *dev, int queue, int64_t dflt)
 /*
  * Snapshot record: parks count u32, then per park device path (u32 length
  * and bytes), queue u32, expire u64; then NIC queue count u32, then per frame
- * len u32 and bytes. The link counters are not in it: the controller gives
- * them back in RESTORE.
+ * len u32 and bytes; then the frames sent after the last DONE: count u32,
+ * bytes u32 and the tx_buf bytes. The link counters are not in it: the
+ * controller gives them back in RESTORE.
  */
 static bool state_save(QEMUFile *f, void *pv, size_t size,
                        const VMStateField *field, JSONWriter *vmdesc,
@@ -528,9 +543,13 @@ static bool state_save(QEMUFile *f, void *pv, size_t size,
         qemu_put_be32(f, r->len);
         qemu_put_buffer(f, r->buf, r->len);
     }
+    qemu_put_be32(f, tx_count);
+    qemu_put_be32(f, tx_buf->len);
+    qemu_put_buffer(f, tx_buf->data, tx_buf->len);
     if (trace) {
-        fprintf(trace, "save tx_parked=%u nic_queued=%u\n",
-                g_list_length(parks), g_queue_get_length(&nic_queue));
+        fprintf(trace, "save tx_parked=%u nic_queued=%u tx=%u\n",
+                g_list_length(parks), g_queue_get_length(&nic_queue),
+                tx_count);
         fflush(trace);
     }
     return true;
@@ -570,9 +589,20 @@ static bool state_load(QEMUFile *f, void *pv, size_t size,
         qemu_get_buffer(f, r->buf, len);
         rx_give(r);
     }
+    tx_count = qemu_get_be32(f);
+    n = qemu_get_be32(f);
+    if (tx_count > MAX_SLICE_FRAMES || n > MAX_SLICE_BYTES ||
+        n < tx_count * 20) {
+        error_setg(errp, "vms: %u tx frames in %u bytes in snapshot",
+                   tx_count, n);
+        return false;
+    }
+    g_byte_array_set_size(tx_buf, n);
+    qemu_get_buffer(f, tx_buf->data, n);
     if (trace) {
-        fprintf(trace, "load tx_parked=%u nic_queued=%u\n",
-                g_list_length(parks), g_queue_get_length(&nic_queue));
+        fprintf(trace, "load tx_parked=%u nic_queued=%u tx=%u\n",
+                g_list_length(parks), g_queue_get_length(&nic_queue),
+                tx_count);
         fflush(trace);
     }
     return true;
@@ -586,8 +616,8 @@ static const VMStateInfo state_info = {
 
 static const VMStateDescription vmstate_net = {
     .name = "vms-net",
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .fields = (const VMStateField[]) {
         {
             .name = "state",

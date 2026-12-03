@@ -31,6 +31,7 @@
 #include "hw/core/cpu.h"
 
 #include "tcg-accel-ops.h"
+#include "vms/icount-sim.h"
 #include "tcg-accel-ops-icount.h"
 #include "tcg-accel-ops-rr.h"
 
@@ -134,6 +135,7 @@ void icount_prepare_for_run(CPUState *cpu, int64_t cpu_budget)
 
 void icount_process_data(CPUState *cpu)
 {
+    vms_icount_race(cpu);
     /* Account for executed instructions */
     icount_update(cpu);
 

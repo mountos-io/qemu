@@ -7,8 +7,13 @@
  * only when the vCPU thread accounts them after the run. A warp in that
  * window reads a clock that is short by those instructions, and the next
  * timer then fires late by the same count. The main loop must not warp while
- * a vCPU has an open budget. The vCPU thread wakes the main loop again after
- * it accounts the run, so the warp occurs later from an exact clock.
+ * a vCPU has an open budget. A budget check after the deadline read is not
+ * sufficient: the vCPU thread can account the run and clear its budget
+ * between the read and the check. Thus the warp takes the icount before the
+ * deadline read and adds the deadline only when, under the clock write lock,
+ * the icount did not move and no run is open. The vCPU thread wakes the main
+ * loop again after it accounts the run, so the warp occurs later from an
+ * exact clock.
  *
  * A stop requested from the vCPU thread (a snapshot at a slice end) takes
  * effect later in the main loop. An idle guest would warp the clock in that
@@ -23,9 +28,27 @@
 
 /*
  * Returns true while the idle warp must wait: a vCPU has executed
- * instructions not yet in icount, or a hold is set.
+ * instructions not yet in icount, or a hold is set. VMS_ICOUNT_RACE_US=<n>
+ * sleeps n microseconds first, to widen the window that vms_icount_moved
+ * closes (test use only).
  */
 bool vms_icount_no_warp(void);
+
+/*
+ * With VMS_ICOUNT_RACE_US set, a halted vCPU wakes the main loop and sleeps
+ * before it accounts its run, so the warp runs while the run is open (test
+ * use only).
+ */
+void vms_icount_race(CPUState *cpu);
+
+/* Returns the icount that the warp deadline read must contain. */
+int64_t vms_icount_seen(void);
+
+/*
+ * Returns true when the warp must not add its deadline: the icount differs
+ * from "seen" or a run is open. Call with the clock write lock held.
+ */
+bool vms_icount_moved(int64_t seen);
 
 /* Sets or clears the hold on the idle warp. Call with the BQL held. */
 void vms_icount_hold(bool on);

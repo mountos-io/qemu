@@ -294,6 +294,7 @@ void icount_start_warp_timer(void)
 {
     int64_t clock;
     int64_t deadline;
+    int64_t vms_seen;
 
     assert(icount_enabled());
 
@@ -333,6 +334,7 @@ void icount_start_warp_timer(void)
     }
 
     /* We want to use the earliest deadline from ALL vm_clocks */
+    vms_seen = vms_icount_seen();
     clock = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL_RT);
     deadline = qemu_clock_deadline_ns_all(QEMU_CLOCK_VIRTUAL,
                                           ~QEMU_TIMER_ATTR_EXTERNAL);
@@ -364,6 +366,11 @@ void icount_start_warp_timer(void)
              */
             seqlock_write_lock(&timers_state.vm_clock_seqlock,
                                &timers_state.vm_clock_lock);
+            if (vms_icount_moved(vms_seen)) {
+                seqlock_write_unlock(&timers_state.vm_clock_seqlock,
+                                     &timers_state.vm_clock_lock);
+                return;
+            }
             qatomic_set(&timers_state.qemu_icount_bias,
                         timers_state.qemu_icount_bias + deadline);
             seqlock_write_unlock(&timers_state.vm_clock_seqlock,

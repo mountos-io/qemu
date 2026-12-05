@@ -230,8 +230,11 @@ static void read_go_body(uint32_t left)
 static void read_go(void)
 {
     uint32_t len;
+    uint8_t type;
 
-    expect(read_head(&len), MSG_GO, len, 12);
+    /* C does not order argument evaluation, so read the header first. */
+    type = read_head(&len);
+    expect(type, MSG_GO, len, 12);
     read_go_body(len);
 }
 
@@ -716,8 +719,15 @@ void vms_net_attach(int hub_id, NetClientState *port)
     if (restore) {
         uint8_t body[16];
         uint32_t len;
+        uint8_t type;
 
-        expect(read_head(&len), MSG_RESTORE, len, sizeof(body));
+        type = read_head(&len);
+        expect(type, MSG_RESTORE, len, sizeof(body));
+        if (len != sizeof(body)) {
+            error_report("vms: RESTORE with a body of %u bytes (vm=%u)", len,
+                         vm_id);
+            exit(1);
+        }
         read_full(body, sizeof(body));
         tx_seq = ldq_le_p(body);
         tx_dropped = ldq_le_p(body + 8);

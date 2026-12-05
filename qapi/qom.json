@@ -880,10 +880,11 @@
 # @hub: hub id of the link
 # @restore: the VM loads a snapshot
 # @trace: trace file path
+# @timeout-ms: longest wait for the controller, 0 for the default
 ##
 { 'struct': 'VmsNetLinkProperties',
   'data': { 'sock': 'str', '*vm': 'uint32', '*hub': 'uint32',
-            '*restore': 'bool', '*trace': 'str' } }
+            '*restore': 'bool', '*trace': 'str', '*timeout-ms': 'uint32' } }
 
 ##
 # @VfioUserServerProperties:

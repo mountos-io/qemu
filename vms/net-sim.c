@@ -5,6 +5,7 @@
  */
 
 #include "qemu/osdep.h"
+#include <poll.h>
 #include "qemu/timer.h"
 #include "qemu/iov.h"
 #include "qemu/cutils.h"
@@ -30,8 +31,13 @@ enum {
     MSG_SNAP = 5,
     MSG_SNAPPED = 6,
     MSG_RESTORE = 7,
-    VERSION = 2,
+    VERSION = 3,
     HELLO_RESTORE = 1,
+    /* Waits that need no running slice: the first GO, RESTORE, a GO at resume. */
+    START_WAIT_MS = 600 * 1000,
+    /* A barrier wait is at least this long, and at least this many slices. */
+    BARRIER_WAIT_MIN_MS = 60 * 1000,
+    BARRIER_WAIT_SLICES = 100,
     MAX_FRAME = 65536,
     /* Per-slice limits keep DONE well inside its u32 length. */
     MAX_SLICE_FRAMES = 4096,
@@ -64,6 +70,11 @@ static uint64_t tx_seq;
 static uint64_t tx_dropped;
 static bool gone;
 static bool restore;
+static uint32_t timeout_ms;
+/* Host time of the open slice and the longest slice so far. Only bounds a wait. */
+static int64_t slice_wall_start;
+static int64_t slice_wall_max;
+static bool barrier_wait;
 static bool stopped;
 /* A SNAP stopped the VM at this slice end; SNAPPED goes out at the stop. */
 static bool snapping;
@@ -92,14 +103,70 @@ static void put64(GByteArray *b, uint64_t v)
     g_byte_array_append(b, (uint8_t *)&v, 8);
 }
 
+/* The longest time the VM waits for the controller for the current read. */
+static int64_t wait_limit_ms(void)
+{
+    if (timeout_ms) {
+        return timeout_ms;
+    }
+    if (!barrier_wait) {
+        return START_WAIT_MS;
+    }
+    return MAX(BARRIER_WAIT_MIN_MS,
+               slice_wall_max / SCALE_MS * BARRIER_WAIT_SLICES);
+}
+
+static void stall_exit(int64_t limit)
+{
+    error_report("vms: no data from controller %s for %" PRId64 " ms (vm=%u)",
+                 sock_path, limit, vm_id);
+    if (trace) {
+        fprintf(trace, "stall limit_ms=%" PRId64 "\n", limit);
+        fflush(trace);
+    }
+    exit(VMS_NET_EXIT_STALL);
+}
+
+/*
+ * Waits until the socket has data or the limit passes. The BQL is held, so a
+ * controller that does not answer would block the main loop and every
+ * signal for good.
+ */
+static void wait_readable(void)
+{
+    int64_t limit = wait_limit_ms();
+    int64_t end = qemu_clock_get_ns(QEMU_CLOCK_REALTIME) + limit * SCALE_MS;
+    struct pollfd p = { .fd = fd, .events = POLLIN };
+
+    for (;;) {
+        int64_t left = end - qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+        int n;
+
+        if (left <= 0) {
+            stall_exit(limit);
+        }
+        n = poll(&p, 1, MIN((left + SCALE_MS - 1) / SCALE_MS, INT_MAX));
+        if (n > 0) {
+            return;
+        }
+        if (n < 0 && errno != EINTR) {
+            error_report("vms: poll on controller socket %s failed (vm=%u): %s",
+                         sock_path, vm_id, strerror(errno));
+            exit(1);
+        }
+    }
+}
+
 static void read_full(void *buf, size_t len)
 {
     uint8_t *p = buf;
 
     while (len) {
-        ssize_t n = read(fd, p, len);
+        ssize_t n;
 
-        if (n < 0 && errno == EINTR) {
+        wait_readable();
+        n = read(fd, p, len);
+        if (n < 0 && (errno == EINTR || errno == EAGAIN)) {
             continue;
         }
         if (n <= 0) {
@@ -187,12 +254,25 @@ static void bad_go(uint32_t len)
  */
 static void read_go_body(uint32_t left)
 {
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     uint8_t hdr[12];
+    uint64_t next;
     uint32_t n;
 
     read_full(hdr, sizeof(hdr));
     left -= sizeof(hdr);
-    until = ldq_le_p(hdr);
+    /*
+     * The slice end must lie after the clock, else the barrier fires at once.
+     * The barrier fires at the last slice end, so the clock is never below it:
+     * this also keeps the slice end from going down.
+     */
+    next = ldq_le_p(hdr);
+    if (next > INT64_MAX || (int64_t)next <= now) {
+        error_report("vms: GO until=%" PRIu64 " is not after now=%" PRId64
+                     " (vm=%u)", next, now, vm_id);
+        exit(1);
+    }
+    until = next;
     n = ldl_le_p(hdr + 8);
     if (n > left / 24) {
         bad_go(left);
@@ -219,6 +299,11 @@ static void read_go_body(uint32_t left)
         left -= len;
         r = g_malloc(sizeof(*r) + len);
         r->t = ldq_le_p(h);
+        if (r->t > INT64_MAX || (int64_t)r->t < now) {
+            error_report("vms: GO frame t=%" PRIu64 " is before now=%" PRId64
+                         " (vm=%u)", r->t, now, vm_id);
+            exit(1);
+        }
         r->src_vm = ldl_le_p(h + 8);
         r->src_seq = ldq_le_p(h + 12);
         r->len = len;
@@ -228,6 +313,7 @@ static void read_go_body(uint32_t left)
     if (left) {
         bad_go(left);
     }
+    slice_wall_start = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
 }
 
 static void read_go(void)
@@ -292,8 +378,16 @@ static void rx_fire(void *opaque)
         g_queue_pop_head(&rx_queue);
         if (trace) {
             fprintf(trace, "rx t=%" PRId64 " now=%" PRId64 " src=%u seq=%"
-                    PRIu64 " len=%u cpu=%d\n", r->t, now, r->src_vm,
-                    r->src_seq, r->len, current_cpu != NULL);
+                    PRIu64 " len=%u cpu=%d%s\n", r->t, now, r->src_vm,
+                    r->src_seq, r->len, current_cpu != NULL,
+                    r->t < now ? " late=1" : "");
+            fflush(trace);
+        }
+        /* A late frame breaks the lookahead rule: no run can use it. */
+        if (r->t < now) {
+            error_report("vms: frame for t=%" PRId64 " is late at now=%"
+                         PRId64 " (vm=%u)", r->t, now, vm_id);
+            exit(1);
         }
         rx_give(r);
     }
@@ -307,6 +401,7 @@ static void send_slice(int64_t at, uint8_t type)
 
     put64(msg, at);
     put32(msg, tx_count);
+    put64(msg, tx_dropped);
     g_byte_array_append(msg, tx_buf->data, tx_buf->len);
     send_msg(msg, type);
     g_byte_array_set_size(tx_buf, 0);
@@ -381,10 +476,15 @@ static void barrier_fire(void *opaque)
                 now, until, tx_count, current_cpu != NULL);
         fflush(trace);
     }
+    slice_wall_max = MAX(slice_wall_max,
+                         qemu_clock_get_ns(QEMU_CLOCK_REALTIME) -
+                         slice_wall_start);
     send_slice(now, MSG_DONE);
 
+    barrier_wait = true;
     type = read_head(&len);
     if (type == MSG_SNAP) {
+        barrier_wait = false;
         if (len) {
             error_report("vms: SNAP with a body of %u bytes (vm=%u)", len,
                          vm_id);
@@ -404,6 +504,7 @@ static void barrier_fire(void *opaque)
     }
     expect(type, MSG_GO, len, 12);
     read_go_body(len);
+    barrier_wait = false;
     arm_rx();
     timer_mod_ns(barrier, until);
 }
@@ -643,6 +744,7 @@ struct VmsNetLinkObject {
     char *trace;
     uint32_t vm;
     uint32_t hub;
+    uint32_t timeout_ms;
     bool restore;
     bool done;
 };
@@ -758,6 +860,7 @@ static void link_complete(UserCreatable *uc, Error **errp)
     vm_id = o->vm;
     hub = o->hub;
     restore = o->restore;
+    timeout_ms = o->timeout_ms;
     enabled = true;
     vmstate_register(NULL, 0, &vmstate_net, &enabled);
     qemu_add_vm_change_state_handler(state_change, NULL);
@@ -780,6 +883,8 @@ static void link_class_init(ObjectClass *oc, const void *data)
                               (void *)offsetof(VmsNetLinkObject, vm));
     object_class_property_add(oc, "hub", "uint32", num_get, num_set, NULL,
                               (void *)offsetof(VmsNetLinkObject, hub));
+    object_class_property_add(oc, "timeout-ms", "uint32", num_get, num_set, NULL,
+                              (void *)offsetof(VmsNetLinkObject, timeout_ms));
     object_class_property_add_bool(oc, "restore", restore_get, restore_set);
     object_class_property_add_str(oc, "trace", trace_get, trace_set);
 }
@@ -810,7 +915,6 @@ void vms_net_attach(int hub_id, NetClientState *port)
 {
     Error *err = NULL;
     g_autoptr(GByteArray) msg = NULL;
-    uint8_t mac[6] = { 0 };
 
     if (!vms_net_owns(hub_id)) {
         return;
@@ -829,7 +933,6 @@ void vms_net_attach(int hub_id, NetClientState *port)
     msg = new_msg();
     put32(msg, vm_id);
     g_byte_array_append(msg, (uint8_t[]){ VERSION, 0 }, 2);
-    g_byte_array_append(msg, mac, sizeof(mac));
     g_byte_array_append(msg, (uint8_t[]){ restore ? HELLO_RESTORE : 0 }, 1);
     send_msg(msg, MSG_HELLO);
     if (restore) {

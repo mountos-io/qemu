@@ -11,19 +11,28 @@
  * "-object vms-net-link,id=<id>,sock=<path>,vm=<id>,hub=<hub id>" sets the
  * link. restore=on is for a VM that starts from a snapshot (-incoming).
  * trace=<path> writes a trace of each barrier, sent frame and received frame.
+ * timeout-ms=<n> is the longest wait for data from the controller. When it
+ * passes, QEMU exits with status VMS_NET_EXIT_STALL. Zero (the default) gives
+ * 10 minutes for the start waits (first GO, RESTORE, GO at resume) and, at a
+ * barrier, 100 times the longest slice so far in host time, at least 1 minute.
  * The object must be on the command line, only one is allowed, and its
  * settings cannot change after start.
  *
  * Messages, little endian, each "u32 len | u8 type | body" (len counts type
- * and body). Protocol version 2:
- *   HELLO (VM to controller): vm u32, version u16, mac[6], flags u8
+ * and body). Protocol version 3:
+ *   HELLO (VM to controller): vm u32, version u16, flags u8
  *     (bit 0: restore)
  *   RESTORE (controller to VM, only after a HELLO with restore): tx_seq u64,
  *     tx_dropped u64. Sets the link counters of the snapshot slice end.
  *   GO (controller to VM): until_ns u64, n u32, then n times
  *     t_ns u64, src_vm u32, src_seq u64, len u32, bytes
- *   DONE (VM to controller): at_ns u64, n u32, then n times
+ *     until_ns must lie after the virtual clock and after the last until_ns.
+ *     A frame must have t_ns at or after the virtual clock. Else the VM
+ *     exits with status 1.
+ *   DONE (VM to controller): at_ns u64, n u32, tx_dropped u64, then n times
  *     t_ns u64, seq u64, len u32, bytes
+ *     tx_dropped counts the frames the link dropped for its limits (a frame
+ *     over 64 KiB, over 4096 frames or 16 MiB in a slice) since the start.
  *   SNAP (controller to VM, empty, in place of a GO): stop at this slice end
  *     for a snapshot. The VM stops at the same instruction and then sends
  *     SNAPPED. At the next start it reads the GO of the next slice.
@@ -49,6 +58,12 @@
 #define VMS_NET_SIM_H
 
 #include "net/net.h"
+
+/*
+ * Exit status of a VM whose controller sent no data within the wait limit. It
+ * is even, so the guest exit device (odd values only) cannot give it.
+ */
+#define VMS_NET_EXIT_STALL 124
 
 /* Returns true when hub_id is the hub that links to the controller. */
 bool vms_net_owns(int hub_id);

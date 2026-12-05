@@ -7,15 +7,22 @@
  * instead of when the host finishes it. The deadline depends only on the model settings and the request
  * order, so the guest sees the same completion times in every run.
  *
- * Scope: requests that complete in the main AioContext under the BQL. The
- * release runs in the thread that fires the virtual-clock timer, so devices on
- * their own iothread are not supported. A drain while the VM runs releases
- * every kept request, not only those of one backend, and waits for the host
- * to finish them. A drain while the VM is stopped releases nothing.
+ * Scope: the model keeps only requests of a virtio-blk device in the main
+ * AioContext, with request-merging and ioeventfd off, on a split ring without
+ * in-order and without SCSI passthrough. Other requests (IDE, SCSI, NVMe, other AioContexts)
+ * complete on the upstream path at host time; the trace shows them as "pass".
+ * A debug request on a kept backend (HMP qemu-io) is not told apart.
  *
- * Snapshot: section "vms-aio" holds next_seq and the kept requests with their
- * deadlines, so a restored VM completes them at the same virtual times. Only
- * virtio-blk with request-merging=off on a split ring is supported.
+ * Drain: after the backend is quiesced, a drain while the VM runs releases the
+ * kept requests of that backend only, and waits for the host to finish them.
+ * A drain of all backends while the VM is stopped releases nothing. A drain of
+ * one backend by its device (blk_drain: reset, unplug) releases in every run
+ * state. A cancel releases the request now. The trace marks
+ * each release before the deadline with "early=<reason>".
+ *
+ * Snapshot: section "vms-aio" holds the model settings, next_seq and the kept
+ * requests with their deadlines, so a restored VM completes them at the same
+ * virtual times. A load under other model settings fails.
  * In a build with vms-test-hooks, VMS_AIO_SAVE_SKIP set writes no kept
  * requests (a negative test only).
  *
@@ -29,6 +36,8 @@
 #ifndef VMS_AIO_SIM_H
 #define VMS_AIO_SIM_H
 
+#include "qemu/aiocb.h"
+
 /* Registers a request before it starts. Call it from the issuing thread. */
 void vms_aio_submit(void *acb, int64_t bytes, BlockBackend *blk,
                     void (*cb)(void *opaque, int ret), void *opaque);
@@ -40,8 +49,14 @@ void vms_aio_submit(void *acb, int64_t bytes, BlockBackend *blk,
  */
 bool vms_aio_hold(void *acb, int ret);
 
-/* Releases every kept request now, in deadline order. For drain points. */
-void vms_aio_drain(void);
+/*
+ * Releases the kept requests of blk now, in deadline order, when the VM runs
+ * or "device" is true (a drain of blk alone). Call it after blk is quiesced.
+ */
+void vms_aio_drain(BlockBackend *blk, bool device);
+
+/* The cancel_async of a block backend request. */
+void vms_aio_cancel_async(BlockAIOCB *acb);
 
 /* Number of kept requests. */
 unsigned vms_aio_pending(void);

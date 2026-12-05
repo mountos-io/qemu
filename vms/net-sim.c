@@ -523,16 +523,18 @@ int64_t vms_net_tx_resume(DeviceState *dev, int queue, int64_t dflt)
 }
 
 /*
- * Snapshot record: parks count u32, then per park device path (u32 length
- * and bytes), queue u32, expire u64; then NIC queue count u32, then per frame
- * len u32 and bytes; then the frames sent after the last DONE: count u32,
- * bytes u32 and the tx_buf bytes. The link counters are not in it: the
- * controller gives them back in RESTORE.
+ * Snapshot record: vm u32 and hub u32 of the link, parks count u32, then per
+ * park device path (u32 length and bytes), queue u32, expire u64; then NIC
+ * queue count u32, then per frame len u32 and bytes; then the frames sent
+ * after the last DONE: count u32, bytes u32 and the tx_buf bytes. The link
+ * counters are not in it: the controller gives them back in RESTORE.
  */
 static bool state_save(QEMUFile *f, void *pv, size_t size,
                        const VMStateField *field, JSONWriter *vmdesc,
                        Error **errp)
 {
+    qemu_put_be32(f, vm_id);
+    qemu_put_be32(f, hub);
     qemu_put_be32(f, g_list_length(parks));
     for (GList *l = parks; l; l = l->next) {
         Park *p = l->data;
@@ -564,7 +566,17 @@ static bool state_save(QEMUFile *f, void *pv, size_t size,
 static bool state_load(QEMUFile *f, void *pv, size_t size,
                        const VMStateField *field, Error **errp)
 {
-    uint32_t n = qemu_get_be32(f);
+    uint32_t snap_vm = qemu_get_be32(f);
+    uint32_t snap_hub = qemu_get_be32(f);
+    uint32_t n;
+
+    /* The controller keys the link state by vm and hub. */
+    if (snap_vm != vm_id || snap_hub != (uint32_t)hub) {
+        error_setg(errp, "vms: snapshot has vms-net-link vm=%u hub=%u, this VM "
+                   "has vm=%u hub=%d", snap_vm, snap_hub, vm_id, hub);
+        return false;
+    }
+    n = qemu_get_be32(f);
 
     for (uint32_t i = 0; i < n; i++) {
         Park *p = g_new0(Park, 1);
@@ -622,8 +634,8 @@ static const VMStateInfo state_info = {
 
 static const VMStateDescription vmstate_net = {
     .name = "vms-net",
-    .version_id = 2,
-    .minimum_version_id = 2,
+    .version_id = 3,
+    .minimum_version_id = 3,
     .fields = (const VMStateField[]) {
         {
             .name = "state",

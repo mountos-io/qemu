@@ -1580,6 +1580,7 @@ typedef struct BlkAioEmAIOCB {
 
 static const AIOCBInfo blk_aio_em_aiocb_info = {
     .aiocb_size         = sizeof(BlkAioEmAIOCB),
+    .cancel_async       = vms_aio_cancel_async,
 };
 
 static void blk_aio_complete(BlkAioEmAIOCB *acb)
@@ -2111,6 +2112,7 @@ void blk_drain(BlockBackend *blk)
     /* We may have -ENOMEDIUM completions in flight */
     AIO_WAIT_WHILE(blk_get_aio_context(blk),
                    qatomic_read(&blk->in_flight) > 0);
+    vms_aio_drain(blk, true);
 
     if (bs) {
         bdrv_drained_end(bs);
@@ -2767,12 +2769,12 @@ static void blk_root_drained_begin(BdrvChild *child)
     BlockBackend *blk = child->opaque;
     ThrottleGroupMember *tgm = &blk->public.throttle_group_member;
 
-    vms_aio_drain();
     if (qatomic_fetch_inc(&blk->quiesce_counter) == 0) {
         if (blk->dev_ops && blk->dev_ops->drained_begin) {
             blk->dev_ops->drained_begin(blk->dev_opaque);
         }
     }
+    vms_aio_drain(blk, false);
 
     /* Note that blk->root may not be accessible here yet if we are just
      * attaching to a BlockDriverState that is drained. Use child instead. */

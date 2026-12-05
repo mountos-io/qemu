@@ -24,6 +24,7 @@
 #include "migration/qemu-file-types.h"
 #include "hw/virtio/virtio.h"
 #include "hw/virtio/virtio-blk.h"
+#include "hw/virtio/virtio-access.h"
 #include "standard-headers/linux/virtio_blk.h"
 #include "vms/aio-sim.h"
 
@@ -256,50 +257,79 @@ unsigned vms_aio_pending(void)
  * Only virtio-blk requests without merging (request-merging=off) on a split
  * ring are supported. Save fails for any other request, or for a request the
  * host has not finished (stop drains them, so this does not occur after a
- * stop).
+ * stop). A restored entry is saved again from its own fields.
+ *
+ * A failed request gets its device error policy here: "ignore" saves ret 0,
+ * "report" keeps ret, and "stop" fails the save, because the restored release
+ * completes the request and cannot stop the VM.
  */
 static bool save_entry(QEMUFile *f, Entry *e, Error **errp)
 {
-    DeviceState *dev = blk_get_attached_dev(e->blk);
-    VirtIOBlockReq *req = e->opaque;
-    VirtQueueElement *elem;
+    VirtIODevice *vdev = e->vdev;
+    VirtQueue *vq = e->vq;
+    uint32_t head = e->head, in_len = e->in_len;
+    uint64_t status_addr = e->status_addr;
+    int ret = e->ret;
     g_autofree char *path = NULL;
-    uint64_t last = 0;
 
-    if (!e->acb) {
-        error_setg(errp, "vms: request seq=%" PRIu64 " came from a snapshot "
-                   "and is still kept; save of a restored entry is not "
-                   "supported", e->seq);
-        return false;
-    }
     if (!qatomic_load_acquire(&e->ready)) {
         error_setg(errp, "vms: request seq=%" PRIu64 " is not finished on the "
                    "host", e->seq);
         return false;
     }
-    if (!dev || !object_dynamic_cast(OBJECT(dev), TYPE_VIRTIO_BLK) ||
-        req->mr_next ||
-        virtio_vdev_has_feature(VIRTIO_DEVICE(dev), VIRTIO_F_RING_PACKED) ||
-        virtio_vdev_has_feature(VIRTIO_DEVICE(dev), VIRTIO_F_IN_ORDER)) {
-        error_setg(errp, "vms: request seq=%" PRIu64 " is not a single "
-                   "virtio-blk request on a split ring", e->seq);
+    if (e->acb) {
+        DeviceState *dev = blk_get_attached_dev(e->blk);
+        VirtIOBlockReq *req = e->opaque;
+        VirtQueueElement *elem = &req->elem;
+        uint64_t last = 0;
+
+        if (!dev || !object_dynamic_cast(OBJECT(dev), TYPE_VIRTIO_BLK) ||
+            req->mr_next) {
+            error_setg(errp, "vms: request seq=%" PRIu64 " is not a single "
+                       "virtio-blk request", e->seq);
+            return false;
+        }
+        vdev = VIRTIO_DEVICE(dev);
+        if (ret) {
+            uint32_t type = virtio_ldl_p(vdev, &req->out.type) &
+                            ~VIRTIO_BLK_T_BARRIER;
+            BlockErrorAction action =
+                blk_get_error_action(e->blk, type == VIRTIO_BLK_T_IN, -ret);
+
+            if (action == BLOCK_ERROR_ACTION_STOP) {
+                error_setg(errp, "vms: request seq=%" PRIu64 " failed with "
+                           "error policy stop; save is not supported", e->seq);
+                return false;
+            }
+            if (action == BLOCK_ERROR_ACTION_IGNORE) {
+                ret = 0;
+            }
+        }
+        /* The status byte is the last byte of the device-writable buffers. */
+        for (unsigned i = 0; i + 1 < elem->in_num; i++) {
+            last += elem->in_sg[i].iov_len;
+        }
+        vq = req->vq;
+        head = elem->index;
+        in_len = req->in_len;
+        status_addr = elem->in_addr[elem->in_num - 1] + in_len - last - 1;
+    }
+    if (virtio_vdev_has_feature(vdev, VIRTIO_F_RING_PACKED) ||
+        virtio_vdev_has_feature(vdev, VIRTIO_F_IN_ORDER)) {
+        error_setg(errp, "vms: request seq=%" PRIu64 " is not on a split ring "
+                   "without in-order", e->seq);
         return false;
     }
-    elem = &req->elem;
-    /* The status byte is the last byte of the device-writable buffers. */
-    for (unsigned i = 0; i + 1 < elem->in_num; i++) {
-        last += elem->in_sg[i].iov_len;
-    }
-    path = object_get_canonical_path(OBJECT(dev));
+    path = object_get_canonical_path(OBJECT(vdev));
     qemu_put_be64(f, e->seq);
     qemu_put_be64(f, e->deadline);
-    qemu_put_be32(f, e->ret);
+    qemu_put_be32(f, ret);
     qemu_put_be32(f, strlen(path));
     qemu_put_buffer(f, (uint8_t *)path, strlen(path));
-    qemu_put_be32(f, virtio_get_queue_index(req->vq));
-    qemu_put_be32(f, elem->index);
-    qemu_put_be32(f, req->in_len);
-    qemu_put_be64(f, elem->in_addr[elem->in_num - 1] + req->in_len - last - 1);
+    qemu_put_be32(f, virtio_get_queue_index(vq));
+    qemu_put_be32(f, head);
+    qemu_put_be32(f, in_len);
+    qemu_put_be64(f, status_addr);
     return true;
 }
 

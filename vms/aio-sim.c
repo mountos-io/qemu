@@ -17,6 +17,9 @@
 #include "qapi/error.h"
 #include "qemu/aio-wait.h"
 #include "qom/object.h"
+#include "qom/object_interfaces.h"
+#include "qapi/visitor.h"
+#include "hw/core/qdev.h"
 #include "system/block-backend.h"
 #include "system/dma.h"
 #include "system/runstate.h"
@@ -28,7 +31,7 @@
 #include "standard-headers/linux/virtio_blk.h"
 #include "vms/aio-sim.h"
 
-/* Settings come from VMS_AIO_MODEL, for example "seed=1,base-ns=100000". */
+/* Settings of the vms-aio-model object. */
 typedef struct VmsAioModel {
     uint64_t seed;
     uint64_t base_ns;
@@ -59,11 +62,16 @@ typedef struct Entry {
     uint64_t status_addr;
 } Entry;
 
-static VmsAioModel settings;
+/*
+ * Upper bound of one request latency: base-ns + per-kib-ns * the KiB of the
+ * largest request + jitter-ns. It keeps every deadline far from overflow.
+ */
+#define MAX_LATENCY_NS (1000 * NANOSECONDS_PER_SECOND)
+#define MAX_REQUEST_KIB (BDRV_REQUEST_MAX_BYTES >> 10)
+
+/* Set once at object completion, before the guest starts; never cleared. */
 static VmsAioModel *model;
 static FILE *trace;
-static GOnce once = G_ONCE_INIT;
-static gpointer init_once(gpointer unused);
 static QemuMutex lock;
 static GHashTable *table;
 static GList *queue;
@@ -173,7 +181,6 @@ void vms_aio_submit(void *acb, int64_t bytes, BlockBackend *blk,
     Entry *e;
     uint64_t lat;
 
-    g_once(&once, init_once, NULL);
     if (!model) {
         return;
     }
@@ -184,7 +191,9 @@ void vms_aio_submit(void *acb, int64_t bytes, BlockBackend *blk,
     e->cb = cb;
     e->opaque = opaque;
     e->seq = next_seq++;
-    lat = model->base_ns + model->per_kib_ns * (uint64_t)(bytes >> 10);
+    /* The block layer rejects a larger request later; clamp to the bound. */
+    lat = model->base_ns + model->per_kib_ns *
+          (uint64_t)(MIN(MAX(bytes, 0), BDRV_REQUEST_MAX_BYTES) >> 10);
     if (model->jitter_ns) {
         lat += mix(model->seed ^ mix(e->seq)) % model->jitter_ns;
     }
@@ -203,7 +212,6 @@ bool vms_aio_hold(void *acb, int ret)
 {
     Entry *e;
 
-    g_once(&once, init_once, NULL);
     if (!model) {
         return false;
     }
@@ -228,7 +236,6 @@ bool vms_aio_hold(void *acb, int ret)
  */
 void vms_aio_drain(void)
 {
-    g_once(&once, init_once, NULL);
     if (!model || !runstate_is_running()) {
         return;
     }
@@ -240,7 +247,6 @@ unsigned vms_aio_pending(void)
 {
     unsigned n;
 
-    g_once(&once, init_once, NULL);
     if (!model) {
         return 0;
     }
@@ -337,7 +343,12 @@ static bool queue_save(QEMUFile *f, void *pv, size_t size,
                        const VMStateField *field, JSONWriter *vmdesc,
                        Error **errp)
 {
+#ifdef CONFIG_VMS_TEST_HOOKS
+    /* Negative test only: VMS_AIO_SAVE_SKIP writes no kept requests. */
     bool skip = getenv("VMS_AIO_SAVE_SKIP") != NULL;
+#else
+    bool skip = false;
+#endif
     unsigned n = 0;
 
     qemu_mutex_lock(&lock);
@@ -367,9 +378,9 @@ static bool queue_load(QEMUFile *f, void *pv, size_t size,
 {
     unsigned n;
 
-    g_once(&once, init_once, NULL);
     if (!model) {
-        error_setg(errp, "vms: snapshot has kept requests, set VMS_AIO_MODEL");
+        error_setg(errp, "vms: snapshot has kept requests, add -object "
+                   "vms-aio-model");
         return false;
     }
     qemu_mutex_lock(&lock);
@@ -448,61 +459,146 @@ static void state_change(void *opaque, bool running, RunState state)
     fflush(trace);
 }
 
-static void parse_settings(const char *text)
+#define TYPE_VMS_AIO_MODEL "vms-aio-model"
+OBJECT_DECLARE_SIMPLE_TYPE(VmsAioModelObject, VMS_AIO_MODEL)
+
+struct VmsAioModelObject {
+    Object parent_obj;
+    VmsAioModel s;
+    char *trace;
+    bool done;
+};
+
+/* The opaque of a number property is its offset in VmsAioModel. */
+static void prop_get(Object *obj, Visitor *v, const char *name, void *opaque,
+                     Error **errp)
 {
-    g_auto(GStrv) parts = g_strsplit(text, ",", -1);
+    uint64_t *p = (void *)((char *)&VMS_AIO_MODEL(obj)->s + (uintptr_t)opaque);
 
-    for (char **p = parts; *p; p++) {
-        g_auto(GStrv) kv = g_strsplit(*p, "=", 2);
-        uint64_t v;
-
-        if (!kv[0] || !kv[1] || qemu_strtou64(kv[1], NULL, 0, &v)) {
-            error_report("vms: bad VMS_AIO_MODEL item '%s'", *p);
-            exit(1);
-        }
-        if (!strcmp(kv[0], "seed")) {
-            settings.seed = v;
-        } else if (!strcmp(kv[0], "base-ns")) {
-            settings.base_ns = v;
-        } else if (!strcmp(kv[0], "per-kib-ns")) {
-            settings.per_kib_ns = v;
-        } else if (!strcmp(kv[0], "jitter-ns")) {
-            settings.jitter_ns = v;
-        } else {
-            error_report("vms: unknown VMS_AIO_MODEL key '%s'", kv[0]);
-            exit(1);
-        }
-    }
+    visit_type_uint64(v, name, p, errp);
 }
 
-static gpointer init_once(gpointer unused)
+static void prop_set(Object *obj, Visitor *v, const char *name, void *opaque,
+                     Error **errp)
 {
-    const char *text = getenv("VMS_AIO_MODEL");
+    VmsAioModelObject *o = VMS_AIO_MODEL(obj);
+    uint64_t *p = (void *)((char *)&o->s + (uintptr_t)opaque);
 
-    if (text && *text) {
-        parse_settings(text);
-        qemu_mutex_init(&lock);
-        table = g_hash_table_new(g_direct_hash, g_direct_equal);
-        if (getenv("VMS_AIO_TRACE")) {
-            trace = fopen(getenv("VMS_AIO_TRACE"), "w");
-        }
-        model = &settings;
+    if (o->done) {
+        error_setg(errp, "vms: %s is fixed after start", name);
+        return;
     }
-    return NULL;
+    visit_type_uint64(v, name, p, errp);
+}
+
+static char *trace_get(Object *obj, Error **errp)
+{
+    return g_strdup(VMS_AIO_MODEL(obj)->trace);
+}
+
+static void trace_set(Object *obj, const char *value, Error **errp)
+{
+    VmsAioModelObject *o = VMS_AIO_MODEL(obj);
+
+    if (o->done) {
+        error_setg(errp, "vms: trace is fixed after start");
+        return;
+    }
+    g_free(o->trace);
+    o->trace = g_strdup(value);
+}
+
+/* Returns false when the worst-case latency is above MAX_LATENCY_NS. */
+static bool latency_ok(const VmsAioModel *s)
+{
+    uint64_t lat;
+
+    return !umul64_overflow(s->per_kib_ns, MAX_REQUEST_KIB, &lat) &&
+           !uadd64_overflow(lat, s->base_ns, &lat) &&
+           !uadd64_overflow(lat, s->jitter_ns, &lat) &&
+           lat <= MAX_LATENCY_NS;
 }
 
 /*
  * The section must exist before an incoming snapshot loads, so it is
- * registered at startup, not at the first request.
+ * registered here, before the devices.
  */
-static void register_state(void)
+static void model_complete(UserCreatable *uc, Error **errp)
 {
-    g_once(&once, init_once, NULL);
+    VmsAioModelObject *o = VMS_AIO_MODEL(uc);
+
     if (model) {
-        vmstate_register(NULL, 0, &vmstate_aio, &settings);
-        if (trace) {
-            qemu_add_vm_change_state_handler(state_change, NULL);
+        error_setg(errp, "vms: only one vms-aio-model is allowed");
+        return;
+    }
+    if (phase_check(PHASE_MACHINE_READY)) {
+        error_setg(errp, "vms: vms-aio-model must be on the command line");
+        return;
+    }
+    if (!latency_ok(&o->s)) {
+        error_setg(errp, "vms: vms-aio-model latency above %" PRIu64 " ns "
+                   "for a request of %" PRIu64 " KiB", (uint64_t)MAX_LATENCY_NS,
+                   (uint64_t)MAX_REQUEST_KIB);
+        return;
+    }
+    if (o->trace && *o->trace) {
+        trace = fopen(o->trace, "w");
+        if (!trace) {
+            error_setg_errno(errp, errno, "vms: open aio trace '%s'", o->trace);
+            return;
         }
     }
+    o->done = true;
+    qemu_mutex_init(&lock);
+    table = g_hash_table_new(g_direct_hash, g_direct_equal);
+    model = &o->s;
+    vmstate_register(NULL, 0, &vmstate_aio, model);
+    if (trace) {
+        qemu_add_vm_change_state_handler(state_change, NULL);
+    }
 }
-migration_init(register_state);
+
+static bool model_prepare_delete(UserCreatable *uc, Error **errp)
+{
+    error_setg(errp, "vms: vms-aio-model cannot be deleted");
+    return false;
+}
+
+static void model_class_init(ObjectClass *oc, const void *data)
+{
+    UserCreatableClass *ucc = USER_CREATABLE_CLASS(oc);
+    static const struct {
+        const char *name;
+        size_t off;
+    } nums[] = {
+        { "seed", offsetof(VmsAioModel, seed) },
+        { "base-ns", offsetof(VmsAioModel, base_ns) },
+        { "per-kib-ns", offsetof(VmsAioModel, per_kib_ns) },
+        { "jitter-ns", offsetof(VmsAioModel, jitter_ns) },
+    };
+
+    ucc->complete = model_complete;
+    ucc->prepare_delete = model_prepare_delete;
+    for (size_t i = 0; i < ARRAY_SIZE(nums); i++) {
+        object_class_property_add(oc, nums[i].name, "uint64", prop_get,
+                                  prop_set, NULL, (void *)nums[i].off);
+    }
+    object_class_property_add_str(oc, "trace", trace_get, trace_set);
+}
+
+static const TypeInfo model_info = {
+    .name = TYPE_VMS_AIO_MODEL,
+    .parent = TYPE_OBJECT,
+    .instance_size = sizeof(VmsAioModelObject),
+    .class_init = model_class_init,
+    .interfaces = (const InterfaceInfo[]) {
+        { TYPE_USER_CREATABLE },
+        { }
+    },
+};
+
+static void register_types(void)
+{
+    type_register_static(&model_info);
+}
+type_init(register_types);

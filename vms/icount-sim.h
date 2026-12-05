@@ -28,18 +28,24 @@
 
 /*
  * Returns true while the idle warp must wait: a vCPU has executed
- * instructions not yet in icount, or a hold is set. VMS_ICOUNT_RACE_US=<n>
- * sleeps n microseconds first, to widen the window that vms_icount_moved
- * closes (test use only).
+ * instructions not yet in icount, or a hold is set. In a build with
+ * vms-test-hooks, VMS_ICOUNT_RACE_US=<n> sleeps n microseconds first, to
+ * widen the window that vms_icount_moved closes.
  */
 bool vms_icount_no_warp(void);
 
 /*
- * With VMS_ICOUNT_RACE_US set, a halted vCPU wakes the main loop and sleeps
- * before it accounts its run, so the warp runs while the run is open (test
- * use only).
+ * In a build with vms-test-hooks and VMS_ICOUNT_RACE_US set, a halted vCPU
+ * wakes the main loop and sleeps before it accounts its run, so the warp runs
+ * while the run is open. Without the hooks it is empty and has no cost.
  */
+#ifdef CONFIG_VMS_TEST_HOOKS
 void vms_icount_race(CPUState *cpu);
+#else
+static inline void vms_icount_race(CPUState *cpu)
+{
+}
+#endif
 
 /* Returns the icount that the warp deadline read must contain. */
 int64_t vms_icount_seen(void);

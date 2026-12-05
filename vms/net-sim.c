@@ -11,6 +11,9 @@
 #include "qemu/sockets.h"
 #include "qemu/error-report.h"
 #include "qapi/error.h"
+#include "qapi/visitor.h"
+#include "qom/object_interfaces.h"
+#include "hw/core/qdev.h"
 #include "hw/core/cpu.h"
 #include "system/runstate.h"
 #include "migration/vmstate.h"
@@ -43,7 +46,7 @@ typedef struct Rx {
     uint8_t buf[];
 } Rx;
 
-static GOnce once = G_ONCE_INIT;
+/* Set once at object completion, before the hubs exist; never cleared. */
 static bool enabled;
 static char *sock_path;
 static uint32_t vm_id;
@@ -631,62 +634,175 @@ static const VMStateDescription vmstate_net = {
     },
 };
 
-static void parse_settings(const char *text)
+#define TYPE_VMS_NET_LINK "vms-net-link"
+OBJECT_DECLARE_SIMPLE_TYPE(VmsNetLinkObject, VMS_NET_LINK)
+
+struct VmsNetLinkObject {
+    Object parent_obj;
+    char *sock;
+    char *trace;
+    uint32_t vm;
+    uint32_t hub;
+    bool restore;
+    bool done;
+};
+
+static bool fixed(VmsNetLinkObject *o, const char *name, Error **errp)
 {
-    g_auto(GStrv) parts = g_strsplit(text, ",", -1);
-
-    for (char **p = parts; *p; p++) {
-        g_auto(GStrv) kv = g_strsplit(*p, "=", 2);
-        uint64_t v = 0;
-
-        if (!kv[0] || !kv[1]) {
-            error_report("vms: bad VMS_NET item '%s'", *p);
-            exit(1);
-        }
-        if (!strcmp(kv[0], "sock")) {
-            sock_path = g_strdup(kv[1]);
-            continue;
-        }
-        if (qemu_strtou64(kv[1], NULL, 0, &v) || v > INT32_MAX) {
-            error_report("vms: bad VMS_NET number '%s'", *p);
-            exit(1);
-        }
-        if (!strcmp(kv[0], "restore")) {
-            restore = v;
-        } else if (!strcmp(kv[0], "vm")) {
-            vm_id = v;
-        } else if (!strcmp(kv[0], "hub")) {
-            hub = v;
-        } else {
-            error_report("vms: unknown VMS_NET key '%s'", kv[0]);
-            exit(1);
-        }
+    if (o->done) {
+        error_setg(errp, "vms: %s is fixed after start", name);
     }
-    if (!sock_path) {
-        error_report("vms: VMS_NET needs sock=<path>");
-        exit(1);
+    return o->done;
+}
+
+/* The opaque of a number property is its offset in VmsNetLinkObject. */
+static void num_get(Object *obj, Visitor *v, const char *name, void *opaque,
+                    Error **errp)
+{
+    uint32_t *p = (void *)((char *)obj + (uintptr_t)opaque);
+
+    visit_type_uint32(v, name, p, errp);
+}
+
+static void num_set(Object *obj, Visitor *v, const char *name, void *opaque,
+                    Error **errp)
+{
+    uint32_t *p = (void *)((char *)obj + (uintptr_t)opaque);
+    uint32_t n;
+
+    if (fixed(VMS_NET_LINK(obj), name, errp) ||
+        !visit_type_uint32(v, name, &n, errp)) {
+        return;
+    }
+    if (n > INT32_MAX) {
+        error_setg(errp, "vms: %s=%u is above %d", name, n, INT32_MAX);
+        return;
+    }
+    *p = n;
+}
+
+static char *sock_get(Object *obj, Error **errp)
+{
+    return g_strdup(VMS_NET_LINK(obj)->sock);
+}
+
+static void sock_set(Object *obj, const char *value, Error **errp)
+{
+    VmsNetLinkObject *o = VMS_NET_LINK(obj);
+
+    if (!fixed(o, "sock", errp)) {
+        g_free(o->sock);
+        o->sock = g_strdup(value);
     }
 }
 
-static gpointer init_once(gpointer unused)
+static char *trace_get(Object *obj, Error **errp)
 {
-    const char *text = getenv("VMS_NET");
-
-    if (text && *text) {
-        parse_settings(text);
-        if (getenv("VMS_NET_TRACE")) {
-            trace = fopen(getenv("VMS_NET_TRACE"), "w");
-        }
-        enabled = true;
-        vmstate_register(NULL, 0, &vmstate_net, &enabled);
-        qemu_add_vm_change_state_handler(state_change, NULL);
-    }
-    return NULL;
+    return g_strdup(VMS_NET_LINK(obj)->trace);
 }
+
+static void trace_set(Object *obj, const char *value, Error **errp)
+{
+    VmsNetLinkObject *o = VMS_NET_LINK(obj);
+
+    if (!fixed(o, "trace", errp)) {
+        g_free(o->trace);
+        o->trace = g_strdup(value);
+    }
+}
+
+static bool restore_get(Object *obj, Error **errp)
+{
+    return VMS_NET_LINK(obj)->restore;
+}
+
+static void restore_set(Object *obj, bool value, Error **errp)
+{
+    VmsNetLinkObject *o = VMS_NET_LINK(obj);
+
+    if (!fixed(o, "restore", errp)) {
+        o->restore = value;
+    }
+}
+
+/*
+ * The object must exist before the hub ports, so -object items are made
+ * before the network clients. The section is registered here, before the
+ * devices.
+ */
+static void link_complete(UserCreatable *uc, Error **errp)
+{
+    VmsNetLinkObject *o = VMS_NET_LINK(uc);
+
+    if (enabled) {
+        error_setg(errp, "vms: only one vms-net-link is allowed");
+        return;
+    }
+    if (phase_check(PHASE_MACHINE_READY)) {
+        error_setg(errp, "vms: vms-net-link must be on the command line");
+        return;
+    }
+    if (!o->sock || !*o->sock) {
+        error_setg(errp, "vms: vms-net-link needs sock=<path>");
+        return;
+    }
+    if (o->trace && *o->trace) {
+        trace = fopen(o->trace, "w");
+        if (!trace) {
+            error_setg_errno(errp, errno, "vms: open net trace '%s'", o->trace);
+            return;
+        }
+    }
+    o->done = true;
+    sock_path = o->sock;
+    vm_id = o->vm;
+    hub = o->hub;
+    restore = o->restore;
+    enabled = true;
+    vmstate_register(NULL, 0, &vmstate_net, &enabled);
+    qemu_add_vm_change_state_handler(state_change, NULL);
+}
+
+static bool link_prepare_delete(UserCreatable *uc, Error **errp)
+{
+    error_setg(errp, "vms: vms-net-link cannot be deleted");
+    return false;
+}
+
+static void link_class_init(ObjectClass *oc, const void *data)
+{
+    UserCreatableClass *ucc = USER_CREATABLE_CLASS(oc);
+
+    ucc->complete = link_complete;
+    ucc->prepare_delete = link_prepare_delete;
+    object_class_property_add_str(oc, "sock", sock_get, sock_set);
+    object_class_property_add(oc, "vm", "uint32", num_get, num_set, NULL,
+                              (void *)offsetof(VmsNetLinkObject, vm));
+    object_class_property_add(oc, "hub", "uint32", num_get, num_set, NULL,
+                              (void *)offsetof(VmsNetLinkObject, hub));
+    object_class_property_add_bool(oc, "restore", restore_get, restore_set);
+    object_class_property_add_str(oc, "trace", trace_get, trace_set);
+}
+
+static const TypeInfo link_info = {
+    .name = TYPE_VMS_NET_LINK,
+    .parent = TYPE_OBJECT,
+    .instance_size = sizeof(VmsNetLinkObject),
+    .class_init = link_class_init,
+    .interfaces = (const InterfaceInfo[]) {
+        { TYPE_USER_CREATABLE },
+        { }
+    },
+};
+
+static void register_types(void)
+{
+    type_register_static(&link_info);
+}
+type_init(register_types);
 
 bool vms_net_owns(int hub_id)
 {
-    g_once(&once, init_once, NULL);
     return enabled && hub_id == hub;
 }
 

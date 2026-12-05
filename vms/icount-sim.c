@@ -16,6 +16,8 @@
 #include "vms/icount-sim.h"
 
 static bool held;
+
+#ifdef CONFIG_VMS_TEST_HOOKS
 static uint64_t race_us;
 
 static gpointer race_init(gpointer unused)
@@ -37,6 +39,15 @@ static uint64_t race(void)
     return race_us;
 }
 
+void vms_icount_race(CPUState *cpu)
+{
+    if (cpu->halted && race()) {
+        qemu_notify_event();
+        g_usleep(race_us);
+    }
+}
+#endif
+
 void vms_icount_hold(bool on)
 {
     qatomic_store_release(&held, on);
@@ -57,14 +68,6 @@ static bool open_run(void)
     return false;
 }
 
-void vms_icount_race(CPUState *cpu)
-{
-    if (cpu->halted && race()) {
-        qemu_notify_event();
-        g_usleep(race_us);
-    }
-}
-
 int64_t vms_icount_seen(void)
 {
     return qatomic_read(&timers_state.qemu_icount);
@@ -72,9 +75,11 @@ int64_t vms_icount_seen(void)
 
 bool vms_icount_no_warp(void)
 {
+#ifdef CONFIG_VMS_TEST_HOOKS
     if (race()) {
         g_usleep(race_us);
     }
+#endif
     return open_run();
 }
 

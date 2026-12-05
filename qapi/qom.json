@@ -856,6 +856,36 @@
   'data': { 'fd': 'str', 'devid': 'str' } }
 
 ##
+# @VmsAioModelProperties:
+#
+# Properties for vms-aio-model objects (vms/aio-sim.h).
+#
+# @seed: seed of the latency jitter
+# @base-ns: latency of each block request
+# @per-kib-ns: latency per KiB of a request
+# @jitter-ns: bound of the seeded jitter
+# @trace: trace file path
+##
+{ 'struct': 'VmsAioModelProperties',
+  'data': { '*seed': 'uint64', '*base-ns': 'uint64', '*per-kib-ns': 'uint64',
+            '*jitter-ns': 'uint64', '*trace': 'str' } }
+
+##
+# @VmsNetLinkProperties:
+#
+# Properties for vms-net-link objects (vms/net-sim.h).
+#
+# @sock: controller socket path
+# @vm: VM id
+# @hub: hub id of the link
+# @restore: the VM loads a snapshot
+# @trace: trace file path
+##
+{ 'struct': 'VmsNetLinkProperties',
+  'data': { 'sock': 'str', '*vm': 'uint32', '*hub': 'uint32',
+            '*restore': 'bool', '*trace': 'str' } }
+
+##
 # @VfioUserServerProperties:
 #
 # Properties for x-vfio-user-server objects.
@@ -1319,6 +1349,8 @@
     'tls-creds-psk',
     'tls-creds-x509',
     'tls-cipher-suites',
+    'vms-aio-model',
+    'vms-net-link',
     { 'name': 'x-remote-object', 'features': [ 'unstable' ] },
     { 'name': 'x-vfio-user-server', 'features': [ 'unstable' ] }
   ] }
@@ -1397,6 +1429,8 @@
       'tls-creds-psk':              'TlsCredsPskProperties',
       'tls-creds-x509':             'TlsCredsX509Properties',
       'tls-cipher-suites':          'TlsCredsProperties',
+      'vms-aio-model':              'VmsAioModelProperties',
+      'vms-net-link':               'VmsNetLinkProperties',
       'x-remote-object':            'RemoteObjectProperties',
       'x-vfio-user-server':         'VfioUserServerProperties'
   } }

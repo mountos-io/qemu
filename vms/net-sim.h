@@ -1,18 +1,18 @@
 /*
  * Virtual-time network link to an external controller.
  *
- * With VMS_NET set, one hub becomes a link to a controller process over a
+ * With a vms-net-link object, one hub becomes a link to a controller process over a
  * Unix stream socket. The vCPU stops at every slice end on the virtual clock
  * and waits for the controller. Frames the guest sends leave at the slice end,
  * stamped with their virtual send time. Frames from the controller enter the
  * guest at the virtual times the controller gives. The guest sees no host
  * timing.
  *
- * VMS_NET="sock=<path>,vm=<id>,hub=<hub id>". VMS_NET_TRACE=<path> writes a
- * trace of each barrier, sent frame and received frame.
- *
- * VMS_NET keys: sock=<path>, vm=<id>, hub=<hub id>, restore=1 for a VM that
- * starts from a snapshot (-incoming).
+ * "-object vms-net-link,id=<id>,sock=<path>,vm=<id>,hub=<hub id>" sets the
+ * link. restore=on is for a VM that starts from a snapshot (-incoming).
+ * trace=<path> writes a trace of each barrier, sent frame and received frame.
+ * The object must be on the command line, only one is allowed, and its
+ * settings cannot change after start.
  *
  * Messages, little endian, each "u32 len | u8 type | body" (len counts type
  * and body). Protocol version 2:
@@ -60,7 +60,7 @@ void vms_net_attach(int hub_id, NetClientState *port);
 ssize_t vms_net_tx(const struct iovec *iov, int iovcnt);
 
 /*
- * virtio-net tx timer of a queue at a device stop. With VMS_NET set and the
+ * virtio-net tx timer of a queue at a device stop. With the link set and the
  * VM stopped, keeps the expire time of a pending timer.
  */
 void vms_net_tx_park(DeviceState *dev, int queue, QEMUTimer *t);

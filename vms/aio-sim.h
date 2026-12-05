@@ -1,9 +1,10 @@
 /*
  * Virtual-time completion of block requests.
  *
- * With the model object present, every request issued through the block
- * backend completes at a deadline on the virtual clock instead of when the host
- * finishes it. The deadline depends only on the model settings and the request
+ * With the object "-object vms-aio-model,id=<id>,seed=<n>,base-ns=<n>,
+ * per-kib-ns=<n>,jitter-ns=<n>[,trace=<path>]" present, every request issued
+ * through the block backend completes at a deadline on the virtual clock
+ * instead of when the host finishes it. The deadline depends only on the model settings and the request
  * order, so the guest sees the same completion times in every run.
  *
  * Scope: requests that complete in the main AioContext under the BQL. The
@@ -15,7 +16,12 @@
  * Snapshot: section "vms-aio" holds next_seq and the kept requests with their
  * deadlines, so a restored VM completes them at the same virtual times. Only
  * virtio-blk with request-merging=off on a split ring is supported.
- * VMS_AIO_SAVE_SKIP set writes no kept requests (a negative test only).
+ * In a build with vms-test-hooks, VMS_AIO_SAVE_SKIP set writes no kept
+ * requests (a negative test only).
+ *
+ * The object must be on the command line and only one is allowed. Its
+ * settings cannot change after start. The worst-case latency of the largest
+ * request must be at most 1000 s.
  *
  * This work is licensed under the terms of the GNU GPL, version 2 or later.
  */

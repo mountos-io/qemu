@@ -45,6 +45,8 @@ option('gdb', type: 'string', value: '',
 
 option('docs', type : 'feature', value : 'auto',
        description: 'Documentations build support')
+option('vms_test_hooks', type : 'boolean', value : false,
+       description: 'vms test hooks read from the environment (gate builds only)')
 option('fuzzing', type : 'boolean', value: false,
        description: 'build fuzzing targets')
 option('gettext', type : 'feature', value : 'auto',

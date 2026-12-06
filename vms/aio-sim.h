@@ -2,7 +2,8 @@
  * Virtual-time completion of block requests.
  *
  * With the object "-object vms-aio-model,id=<id>,seed=<n>,base-ns=<n>,
- * per-kib-ns=<n>,jitter-ns=<n>[,trace=<path>][,strict=on]" present, every request issued
+ * per-kib-ns=<n>,jitter-ns=<n>[,eio-read-ppm=<n>][,eio-write-ppm=<n>]
+ * [,trace=<path>][,strict=on]" present, every request issued
  * through the block backend completes at a deadline on the virtual clock
  * instead of when the host finishes it. The deadline depends only on the model settings and the request
  * order, so the guest sees the same completion times in every run.
@@ -13,6 +14,19 @@
  * complete on the upstream path at host time; the trace shows them as "pass".
  * With strict=on, such a request ends QEMU with status VMS_AIO_EXIT_STRICT.
  * A debug request on a kept backend (HMP qemu-io) is not told apart.
+ *
+ * Overlap: a request that overlaps a kept request of the same backend, when
+ * one of the two is not a read, waits at submit until the host has finished
+ * the kept one. So the host runs overlapping requests in submit order, and
+ * the data does not depend on host thread timing. The trace line "overlap"
+ * names both requests.
+ *
+ * Faults: eio-read-ppm and eio-write-ppm (0 to 1000000) give the rate of
+ * reads and writes that complete with -EIO. The draw uses the seed and the
+ * request seq, with a salt that the jitter draw does not use, so the same
+ * requests fail in every run. A failed write still reaches the image (the
+ * data of a failed write is not known). A flush never fails. The trace marks
+ * each failed request with "fault=eio" on its submit line.
  *
  * Drain: after the backend is quiesced, a drain while the VM runs releases the
  * kept requests of that backend only, and waits for the host to finish them.
@@ -25,7 +39,8 @@
  * status VMS_AIO_EXIT_STRICT. The trace marks
  * each release before the deadline with "early=<reason>".
  *
- * Snapshot: section "vms-aio" holds the model settings, next_seq and the kept
+ * Snapshot: section "vms-aio" holds the model settings (with the fault
+ * rates), next_seq and the kept
  * requests with their deadlines, so a restored VM completes them at the same
  * virtual times. A load under other model settings fails.
  * In a build with vms-test-hooks, VMS_AIO_SAVE_SKIP set writes no kept
@@ -55,9 +70,18 @@
  */
 #define VMS_AIO_EXIT_STRICT 122
 
-/* Registers a request before it starts. Call it from the issuing thread. */
-void vms_aio_submit(void *acb, int64_t bytes, BlockBackend *blk,
-                    void (*cb)(void *opaque, int ret), void *opaque);
+/* Kind of a block request. */
+#define VMS_AIO_OTHER 0
+#define VMS_AIO_READ 1
+#define VMS_AIO_WRITE 2
+
+/*
+ * Registers a request before it starts. Call it from the issuing thread.
+ * kind is VMS_AIO_READ, VMS_AIO_WRITE or VMS_AIO_OTHER (flush, discard, ioctl).
+ */
+void vms_aio_submit(void *acb, int64_t offset, int64_t bytes, int kind,
+                    BlockBackend *blk, void (*cb)(void *opaque, int ret),
+                    void *opaque);
 
 /*
  * Called when the host finishes a request with result ret. Returns true when

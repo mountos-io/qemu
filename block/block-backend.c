@@ -1603,6 +1603,9 @@ static void blk_aio_complete_bh(void *opaque)
     blk_aio_complete(acb);
 }
 
+static void coroutine_fn blk_aio_read_entry(void *opaque);
+static void coroutine_fn blk_aio_write_entry(void *opaque);
+
 static BlockAIOCB *blk_aio_prwv(BlockBackend *blk, int64_t offset,
                                 int64_t bytes,
                                 void *iobuf, CoroutineEntry co_entry,
@@ -1623,7 +1626,8 @@ static BlockAIOCB *blk_aio_prwv(BlockBackend *blk, int64_t offset,
     };
     acb->bytes = bytes;
     acb->has_returned = false;
-    vms_aio_submit(acb, bytes, blk, cb, opaque);
+    vms_aio_submit(acb, offset, bytes, co_entry == blk_aio_read_entry ? VMS_AIO_READ :
+                   co_entry == blk_aio_write_entry ? VMS_AIO_WRITE : VMS_AIO_OTHER, blk, cb, opaque);
 
     co = qemu_coroutine_create(co_entry, acb);
     aio_co_enter(qemu_get_current_aio_context(), co);

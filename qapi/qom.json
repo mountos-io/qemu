@@ -864,12 +864,15 @@
 # @base-ns: latency of each block request
 # @per-kib-ns: latency per KiB of a request
 # @jitter-ns: bound of the seeded jitter
+# @eio-read-ppm: reads per million that fail with EIO
+# @eio-write-ppm: writes per million that fail with EIO
 # @trace: trace file path
 # @strict: a request the model cannot keep, or a cancel, ends QEMU
 ##
 { 'struct': 'VmsAioModelProperties',
   'data': { '*seed': 'uint64', '*base-ns': 'uint64', '*per-kib-ns': 'uint64',
-            '*jitter-ns': 'uint64', '*trace': 'str', '*strict': 'bool' } }
+            '*jitter-ns': 'uint64', '*eio-read-ppm': 'uint64',
+            '*eio-write-ppm': 'uint64', '*trace': 'str', '*strict': 'bool' } }
 
 ##
 # @VmsNetLinkProperties:

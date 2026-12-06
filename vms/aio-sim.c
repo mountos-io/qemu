@@ -38,6 +38,8 @@ typedef struct VmsAioModel {
     uint64_t base_ns;
     uint64_t per_kib_ns;
     uint64_t jitter_ns;
+    uint64_t eio_read_ppm;
+    uint64_t eio_write_ppm;
 } VmsAioModel;
 
 /*
@@ -55,6 +57,10 @@ typedef struct Entry {
     int ret;
     int64_t deadline;
     uint64_t seq;
+    int64_t offset;
+    int64_t bytes;
+    int kind;
+    bool fault;
     bool ready;
     bool taken;
     VirtIODevice *vdev;
@@ -70,6 +76,9 @@ typedef struct Entry {
  */
 #define MAX_LATENCY_NS (1000 * NANOSECONDS_PER_SECOND)
 #define MAX_REQUEST_KIB (BDRV_REQUEST_MAX_BYTES >> 10)
+#define PPM 1000000
+/* Salt of the fault draw; the jitter draw does not use it. */
+#define FAULT_SALT 0x6661756c74656971ULL
 
 /* Set once at object completion, before the guest starts; never cleared. */
 static VmsAioModel *model;
@@ -105,6 +114,54 @@ static gint entry_cmp(gconstpointer a, gconstpointer b)
 }
 
 static void fire(void *opaque);
+
+/* True when a request fails with -EIO: the seeded draw of its seq and kind. */
+static bool fault_draw(uint64_t seq, int kind)
+{
+    uint64_t ppm = kind == VMS_AIO_READ ? model->eio_read_ppm :
+                   kind == VMS_AIO_WRITE ? model->eio_write_ppm : 0;
+
+    return ppm &&
+           mix(mix(model->seed + FAULT_SALT + kind) ^ mix(seq)) % PPM < ppm;
+}
+
+/*
+ * True when the kept request x and a new request of blk at offset/bytes
+ * touch the same bytes and one of the two is not a read.
+ */
+static bool overlaps(const Entry *x, BlockBackend *blk, int64_t offset,
+                     int64_t bytes, int kind)
+{
+    return x->blk == blk &&
+           (x->kind != VMS_AIO_READ || kind != VMS_AIO_READ) && bytes > 0 && x->bytes > 0 && offset < x->offset + x->bytes &&
+           x->offset < offset + bytes;
+}
+
+/* Caller holds the lock. The first kept request that the new one overlaps. */
+static Entry *overlap_locked(BlockBackend *blk, int64_t offset, int64_t bytes,
+                             int kind, bool unfinished)
+{
+    for (GList *l = queue; l; l = l->next) {
+        Entry *x = l->data;
+
+        if (overlaps(x, blk, offset, bytes, kind) &&
+            !(unfinished && qatomic_load_acquire(&x->ready))) {
+            return x;
+        }
+    }
+    return NULL;
+}
+
+static bool overlap_unfinished(BlockBackend *blk, int64_t offset,
+                               int64_t bytes, int kind)
+{
+    bool r;
+
+    qemu_mutex_lock(&lock);
+    r = overlap_locked(blk, offset, bytes, kind, true) != NULL;
+    qemu_mutex_unlock(&lock);
+    return r;
+}
 
 /*
  * Caller holds the lock. The timer is made at first use: the settings are
@@ -263,10 +320,11 @@ static void strict_exit(BlockBackend *blk, const char *what, const char *why)
     exit(VMS_AIO_EXIT_STRICT);
 }
 
-void vms_aio_submit(void *acb, int64_t bytes, BlockBackend *blk,
-                    void (*cb)(void *opaque, int ret), void *opaque)
+void vms_aio_submit(void *acb, int64_t offset, int64_t bytes, int kind,
+                    BlockBackend *blk, void (*cb)(void *opaque, int ret),
+                    void *opaque)
 {
-    Entry *e;
+    Entry *e, *x;
     DeviceState *dev;
     const char *why;
     uint64_t lat;
@@ -291,14 +349,35 @@ void vms_aio_submit(void *acb, int64_t bytes, BlockBackend *blk,
     }
     dev = blk_get_attached_dev(blk);
     e = g_new0(Entry, 1);
-    qemu_mutex_lock(&lock);
     e->acb = acb;
+    e->offset = offset;
+    e->bytes = bytes;
+    e->kind = kind;
     e->blk = blk;
     e->cb = cb;
     e->opaque = opaque;
     e->vdev = dev && object_dynamic_cast(OBJECT(dev), TYPE_VIRTIO_DEVICE) ?
               VIRTIO_DEVICE(dev) : NULL;
+    now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    qemu_mutex_lock(&lock);
     e->seq = next_seq++;
+    e->fault = fault_draw(e->seq, kind);
+    /*
+     * The queue holds a request until its virtual deadline, so the overlap
+     * line is the same in every run. Only the wait depends on the host.
+     */
+    x = overlap_locked(blk, offset, bytes, kind, false);
+    if (x) {
+        if (trace) {
+            fprintf(trace, "overlap seq=%" PRIu64 " on=%" PRIu64 "\n", e->seq,
+                    x->seq);
+            fflush(trace);
+        }
+        qemu_mutex_unlock(&lock);
+        AIO_WAIT_WHILE_UNLOCKED(NULL, overlap_unfinished(blk, offset, bytes,
+                                                         kind));
+        qemu_mutex_lock(&lock);
+    }
     /* The block layer rejects a larger request later; clamp to the bound. */
     lat = model->base_ns + model->per_kib_ns *
           (uint64_t)(MIN(MAX(bytes, 0), BDRV_REQUEST_MAX_BYTES) >> 10);
@@ -306,13 +385,12 @@ void vms_aio_submit(void *acb, int64_t bytes, BlockBackend *blk,
         lat += mix(model->seed ^ mix(e->seq)) % model->jitter_ns;
     }
     /* lat is at most MAX_LATENCY_NS; saturate for a clock near INT64_MAX. */
-    now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     if (sadd64_overflow(now, (int64_t)lat, &e->deadline)) {
         e->deadline = INT64_MAX;
     }
     if (trace) {
-        fprintf(trace, "submit seq=%" PRIu64 " bytes=%" PRId64 " now=%" PRId64 " deadline=%" PRId64 "\n",
-                e->seq, bytes, now, e->deadline);
+        fprintf(trace, "submit seq=%" PRIu64 " bytes=%" PRId64 " now=%" PRId64 " deadline=%" PRId64 "%s\n",
+                e->seq, bytes, now, e->deadline, e->fault ? " fault=eio" : "");
         fflush(trace);
     }
     g_hash_table_insert(table, acb, e);
@@ -334,7 +412,7 @@ bool vms_aio_hold(void *acb, int ret)
         qemu_mutex_unlock(&lock);
         return false;
     }
-    e->ret = ret;
+    e->ret = e->fault ? -EIO : ret;
     qemu_mutex_unlock(&lock);
     qatomic_store_release(&e->ready, true);
     aio_wait_kick();
@@ -437,8 +515,8 @@ unsigned vms_aio_pending(void)
 }
 
 /*
- * Snapshot record of the queue: the model settings seed, base-ns, per-kib-ns
- * and jitter-ns as u64 each, next_seq u64, count u32, then per entry in
+ * Snapshot record of the queue: the model settings seed, base-ns, per-kib-ns,
+ * jitter-ns, eio-read-ppm and eio-write-ppm as u64 each, next_seq u64, count u32, then per entry in
  * queue order: seq u64, deadline u64, ret u32, device path (u32 length and
  * bytes), queue index u32, head u32, in_len u32, status address u64.
  * Only virtio-blk requests without merging (request-merging=off) on a split
@@ -540,6 +618,8 @@ static bool queue_save(QEMUFile *f, void *pv, size_t size,
     qemu_put_be64(f, model->base_ns);
     qemu_put_be64(f, model->per_kib_ns);
     qemu_put_be64(f, model->jitter_ns);
+    qemu_put_be64(f, model->eio_read_ppm);
+    qemu_put_be64(f, model->eio_write_ppm);
     qemu_put_be64(f, next_seq);
     qemu_put_be32(f, n);
     for (GList *l = queue; l && n; l = l->next) {
@@ -562,10 +642,12 @@ static bool queue_load(QEMUFile *f, void *pv, size_t size,
                        const VMStateField *field, Error **errp)
 {
     static const char *const names[] = {
-        "seed", "base-ns", "per-kib-ns", "jitter-ns"
+        "seed", "base-ns", "per-kib-ns", "jitter-ns", "eio-read-ppm",
+        "eio-write-ppm"
     };
     const uint64_t here[] = {
-        model->seed, model->base_ns, model->per_kib_ns, model->jitter_ns
+        model->seed, model->base_ns, model->per_kib_ns, model->jitter_ns,
+        model->eio_read_ppm, model->eio_write_ppm
     };
     unsigned n;
 
@@ -645,8 +727,8 @@ static const VMStateInfo queue_info = {
 
 static const VMStateDescription vmstate_aio = {
     .name = "vms-aio",
-    .version_id = 2,
-    .minimum_version_id = 2,
+    .version_id = 3,
+    .minimum_version_id = 3,
     .fields = (const VMStateField[]) {
         {
             .name = "queue",
@@ -771,6 +853,11 @@ static void model_complete(UserCreatable *uc, Error **errp)
                    (uint64_t)MAX_REQUEST_KIB);
         return;
     }
+    if (o->s.eio_read_ppm > PPM || o->s.eio_write_ppm > PPM) {
+        error_setg(errp, "vms: vms-aio-model eio-read-ppm and eio-write-ppm "
+                   "must be at most %d", PPM);
+        return;
+    }
     if (o->trace && *o->trace) {
         trace = fopen(o->trace, "w");
         if (!trace) {
@@ -807,6 +894,8 @@ static void model_class_init(ObjectClass *oc, const void *data)
         { "base-ns", offsetof(VmsAioModel, base_ns) },
         { "per-kib-ns", offsetof(VmsAioModel, per_kib_ns) },
         { "jitter-ns", offsetof(VmsAioModel, jitter_ns) },
+        { "eio-read-ppm", offsetof(VmsAioModel, eio_read_ppm) },
+        { "eio-write-ppm", offsetof(VmsAioModel, eio_write_ppm) },
     };
 
     ucc->complete = model_complete;

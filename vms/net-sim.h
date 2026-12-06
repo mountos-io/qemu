@@ -22,7 +22,7 @@
  * settings cannot change after start.
  *
  * Messages, little endian, each "u32 len | u8 type | body" (len counts type
- * and body). Protocol version 3:
+ * and body). Protocol version 4:
  *   HELLO (VM to controller): vm u32, version u16, flags u8
  *     (bit 0: restore)
  *   RESTORE (controller to VM, only after a HELLO with restore): tx_seq u64,
@@ -33,10 +33,12 @@
  *     A frame must have t_ns at or after the virtual clock and before
  *     until_ns. Else the VM exits with status 1. On restore=on the clock
  *     checks of the first GO use the clock that the snapshot loads.
- *   DONE (VM to controller): at_ns u64, n u32, tx_dropped u64, then n times
- *     t_ns u64, seq u64, len u32, bytes
+ *   DONE (VM to controller): at_ns u64, n u32, tx_dropped u64,
+ *     blk_faults u64, then n times t_ns u64, seq u64, len u32, bytes
  *     tx_dropped counts the frames the link dropped for its limits (a frame
  *     over 64 KiB, over 4096 frames or 16 MiB in a slice) since the start.
+ *     blk_faults counts the block requests with a fault that completed at or
+ *     before at_ns since the start (vms_aio_faults).
  *   SNAP (controller to VM, empty, in place of a GO): stop at this slice end
  *     for a snapshot. The VM stops at the same instruction and then sends
  *     SNAPPED. At the next start it reads the GO of the next slice.

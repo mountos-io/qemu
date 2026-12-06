@@ -5,6 +5,8 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/units.h"
+#include "qemu/bswap.h"
 #include "qemu/timer.h"
 #include "qemu/main-loop.h"
 #include "qemu/thread.h"
@@ -21,6 +23,8 @@
 #include "qapi/visitor.h"
 #include "hw/core/qdev.h"
 #include "system/block-backend.h"
+#include "block/block-io.h"
+#include "block/graph-lock.h"
 #include "system/dma.h"
 #include "system/runstate.h"
 #include "system/runstate-action.h"
@@ -38,6 +42,8 @@ typedef struct VmsAioModel {
     uint64_t base_ns;
     uint64_t per_kib_ns;
     uint64_t jitter_ns;
+    uint64_t eio_read_ppm;
+    uint64_t eio_write_ppm;
 } VmsAioModel;
 
 /*
@@ -55,6 +61,14 @@ typedef struct Entry {
     int ret;
     int64_t deadline;
     uint64_t seq;
+    int64_t offset;
+    int64_t bytes;
+    int kind;
+    bool fault;
+    /* The bytes at offset before this write, for a crash cut; or NULL. */
+    uint8_t *undo;
+    /* Submitted by a vCPU: a device request, not a debug request (HMP). */
+    bool vcpu;
     bool ready;
     bool taken;
     VirtIODevice *vdev;
@@ -70,6 +84,14 @@ typedef struct Entry {
  */
 #define MAX_LATENCY_NS (1000 * NANOSECONDS_PER_SECOND)
 #define MAX_REQUEST_KIB (BDRV_REQUEST_MAX_BYTES >> 10)
+#define PPM 1000000
+/* Salt of the fault draw; the jitter draw does not use it. */
+#define FAULT_SALT 0x6661756c74656971ULL
+/* Bound of the undo bytes of all kept writes. */
+#define UNDO_MAX (64 * MiB)
+/* Crash file: magic, then version u32, count u32, then per write seq u64, offset u64, bytes u64 and the undo bytes. Little endian. */
+#define CRASH_MAGIC "VMSCRASH"
+#define CRASH_VERSION 1
 
 /* Set once at object completion, before the guest starts; never cleared. */
 static VmsAioModel *model;
@@ -85,6 +107,11 @@ static bool exiting;
 static BlockBackend *device_drain;
 /* strict=on: a request the model cannot keep, or a cancel, ends QEMU. */
 static bool strict;
+/* crash-file: the path of the crash file; NULL when no undo is kept. */
+static char *crash_file;
+static uint64_t undo_total;
+/* Requests with a fault since the start, at submit. */
+static uint64_t fault_total;
 
 static uint64_t mix(uint64_t x)
 {
@@ -106,6 +133,54 @@ static gint entry_cmp(gconstpointer a, gconstpointer b)
 
 static void fire(void *opaque);
 
+/* True when a request fails with -EIO: the seeded draw of its seq and kind. */
+static bool fault_draw(uint64_t seq, int kind)
+{
+    uint64_t ppm = kind == VMS_AIO_READ ? model->eio_read_ppm :
+                   kind == VMS_AIO_WRITE ? model->eio_write_ppm : 0;
+
+    return ppm &&
+           mix(mix(model->seed + FAULT_SALT + kind) ^ mix(seq)) % PPM < ppm;
+}
+
+/*
+ * True when the kept request x and a new request of blk at offset/bytes
+ * touch the same bytes and one of the two is not a read.
+ */
+static bool overlaps(const Entry *x, BlockBackend *blk, int64_t offset,
+                     int64_t bytes, int kind)
+{
+    return x->blk == blk &&
+           (x->kind != VMS_AIO_READ || kind != VMS_AIO_READ) && bytes > 0 && x->bytes > 0 && offset < x->offset + x->bytes &&
+           x->offset < offset + bytes;
+}
+
+/* Caller holds the lock. The first kept request that the new one overlaps. */
+static Entry *overlap_locked(BlockBackend *blk, int64_t offset, int64_t bytes,
+                             int kind, bool unfinished)
+{
+    for (GList *l = queue; l; l = l->next) {
+        Entry *x = l->data;
+
+        if (overlaps(x, blk, offset, bytes, kind) &&
+            !(unfinished && qatomic_load_acquire(&x->ready))) {
+            return x;
+        }
+    }
+    return NULL;
+}
+
+static bool overlap_unfinished(BlockBackend *blk, int64_t offset,
+                               int64_t bytes, int kind)
+{
+    bool r;
+
+    qemu_mutex_lock(&lock);
+    r = overlap_locked(blk, offset, bytes, kind, true) != NULL;
+    qemu_mutex_unlock(&lock);
+    return r;
+}
+
 /*
  * Caller holds the lock. The timer is made at first use: the settings are
  * read at startup, before the clocks exist.
@@ -118,6 +193,18 @@ static void arm_locked(void)
     if (queue) {
         timer_mod(timer, ((Entry *)queue->data)->deadline);
     }
+}
+
+/* Frees an entry that left the queue, with its undo bytes. */
+static void entry_free(Entry *e)
+{
+    if (e->undo) {
+        qemu_mutex_lock(&lock);
+        undo_total -= e->bytes;
+        qemu_mutex_unlock(&lock);
+        g_free(e->undo);
+    }
+    g_free(e);
 }
 
 /* The guest-visible part of a virtio-blk completion, for a restored entry. */
@@ -166,7 +253,7 @@ static void finish(Entry *e, const char *why)
     } else {
         complete_restored(e);
     }
-    g_free(e);
+    entry_free(e);
 }
 
 /*
@@ -263,10 +350,29 @@ static void strict_exit(BlockBackend *blk, const char *what, const char *why)
     exit(VMS_AIO_EXIT_STRICT);
 }
 
-void vms_aio_submit(void *acb, int64_t bytes, BlockBackend *blk,
-                    void (*cb)(void *opaque, int ret), void *opaque)
+/*
+ * The bytes of blk at offset before a write, read below the backend, so the
+ * read does not enter the model or wait for a drained backend.
+ */
+static uint8_t *undo_read(BlockBackend *blk, int64_t offset, int64_t bytes)
 {
-    Entry *e;
+    uint8_t *buf = g_malloc(bytes);
+    int ret;
+
+    GRAPH_RDLOCK_GUARD_MAINLOOP();
+    ret = bdrv_pread((BdrvChild *)blk_root(blk), offset, bytes, buf, 0);
+    if (ret < 0) {
+        g_free(buf);
+        strict_exit(blk, "undo read for a crash cut", strerror(-ret));
+    }
+    return buf;
+}
+
+void vms_aio_submit(void *acb, int64_t offset, int64_t bytes, int kind,
+                    BlockBackend *blk, void (*cb)(void *opaque, int ret),
+                    void *opaque)
+{
+    Entry *e, *x;
     DeviceState *dev;
     const char *why;
     uint64_t lat;
@@ -291,14 +397,21 @@ void vms_aio_submit(void *acb, int64_t bytes, BlockBackend *blk,
     }
     dev = blk_get_attached_dev(blk);
     e = g_new0(Entry, 1);
-    qemu_mutex_lock(&lock);
     e->acb = acb;
+    e->offset = offset;
+    e->bytes = bytes;
+    e->kind = kind;
+    e->vcpu = current_cpu != NULL;
     e->blk = blk;
     e->cb = cb;
     e->opaque = opaque;
     e->vdev = dev && object_dynamic_cast(OBJECT(dev), TYPE_VIRTIO_DEVICE) ?
               VIRTIO_DEVICE(dev) : NULL;
+    now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    qemu_mutex_lock(&lock);
     e->seq = next_seq++;
+    e->fault = fault_draw(e->seq, kind);
+    fault_total += e->fault;
     /* The block layer rejects a larger request later; clamp to the bound. */
     lat = model->base_ns + model->per_kib_ns *
           (uint64_t)(MIN(MAX(bytes, 0), BDRV_REQUEST_MAX_BYTES) >> 10);
@@ -306,13 +419,50 @@ void vms_aio_submit(void *acb, int64_t bytes, BlockBackend *blk,
         lat += mix(model->seed ^ mix(e->seq)) % model->jitter_ns;
     }
     /* lat is at most MAX_LATENCY_NS; saturate for a clock near INT64_MAX. */
-    now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     if (sadd64_overflow(now, (int64_t)lat, &e->deadline)) {
         e->deadline = INT64_MAX;
     }
+    /*
+     * A request completes no earlier than a kept request that it overlaps,
+     * so at a cut every request over a kept write is kept too.
+     */
+    for (GList *l = queue; l; l = l->next) {
+        Entry *y = l->data;
+
+        if (overlaps(y, blk, offset, bytes, kind)) {
+            e->deadline = MAX(e->deadline, y->deadline);
+        }
+    }
+    /*
+     * The queue holds a request until its virtual deadline, so the overlap
+     * line is the same in every run. Only the wait depends on the host.
+     */
+    x = overlap_locked(blk, offset, bytes, kind, false);
+    if (x) {
+        if (trace) {
+            fprintf(trace, "overlap seq=%" PRIu64 " on=%" PRIu64 "\n", e->seq,
+                    x->seq);
+            fflush(trace);
+        }
+        qemu_mutex_unlock(&lock);
+        AIO_WAIT_WHILE_UNLOCKED(NULL, overlap_unfinished(blk, offset, bytes,
+                                                         kind));
+        qemu_mutex_lock(&lock);
+    }
+    if (crash_file && kind == VMS_AIO_WRITE && bytes > 0) {
+        if (bytes > UNDO_MAX - undo_total) {
+            qemu_mutex_unlock(&lock);
+            strict_exit(blk, "undo of kept writes", "above 64 MiB");
+        }
+        undo_total += bytes;
+        qemu_mutex_unlock(&lock);
+        e->undo = undo_read(blk, offset, bytes);
+        qemu_mutex_lock(&lock);
+    }
     if (trace) {
-        fprintf(trace, "submit seq=%" PRIu64 " bytes=%" PRId64 " now=%" PRId64 " deadline=%" PRId64 "\n",
-                e->seq, bytes, now, e->deadline);
+        fprintf(trace, "submit seq=%" PRIu64 " bytes=%" PRId64 " now=%" PRId64 " deadline=%" PRId64 "%s kind=%d\n",
+                e->seq, bytes, now, e->deadline, e->fault ? " fault=eio" : "",
+                kind);
         fflush(trace);
     }
     g_hash_table_insert(table, acb, e);
@@ -320,6 +470,23 @@ void vms_aio_submit(void *acb, int64_t bytes, BlockBackend *blk,
     arm_locked();
     qemu_mutex_unlock(&lock);
 }
+
+#ifdef CONFIG_VMS_TEST_HOOKS
+typedef struct Late {
+    Entry *e;
+    QEMUTimer *t;
+} Late;
+
+static void ready_late(void *opaque)
+{
+    Late *l = opaque;
+
+    qatomic_store_release(&l->e->ready, true);
+    aio_wait_kick();
+    timer_free(l->t);
+    g_free(l);
+}
+#endif
 
 bool vms_aio_hold(void *acb, int ret)
 {
@@ -334,8 +501,24 @@ bool vms_aio_hold(void *acb, int ret)
         qemu_mutex_unlock(&lock);
         return false;
     }
-    e->ret = ret;
+    e->ret = e->fault ? -EIO : ret;
     qemu_mutex_unlock(&lock);
+#ifdef CONFIG_VMS_TEST_HOOKS
+    /*
+     * Negative test only: VMS_AIO_READY_DELAY_MS marks the host part of a
+     * write finished that many ms of host time later.
+     */
+    if (getenv("VMS_AIO_READY_DELAY_MS") && e->kind == VMS_AIO_WRITE) {
+        Late *l = g_new0(Late, 1);
+
+        l->e = e;
+        l->t = aio_timer_new(qemu_get_aio_context(), QEMU_CLOCK_REALTIME,
+                             SCALE_MS, ready_late, l);
+        timer_mod(l->t, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) +
+                  atoi(getenv("VMS_AIO_READY_DELAY_MS")));
+        return true;
+    }
+#endif
     qatomic_store_release(&e->ready, true);
     aio_wait_kick();
     return true;
@@ -415,12 +598,30 @@ void vms_aio_cancel_async(BlockAIOCB *acb)
             fprintf(trace, "cancel seq=%" PRIu64 " host=1\n", e->seq);
             fflush(trace);
         }
-        g_free(e);
+        entry_free(e);
         return;
     }
     e->taken = true;
     qemu_mutex_unlock(&lock);
     aio_bh_schedule_oneshot(qemu_get_aio_context(), cancel_bh, e);
+}
+
+uint64_t vms_aio_faults(int64_t at)
+{
+    uint64_t n;
+
+    if (!model) {
+        return 0;
+    }
+    qemu_mutex_lock(&lock);
+    n = fault_total;
+    for (GList *l = queue; l; l = l->next) {
+        Entry *e = l->data;
+
+        n -= e->fault && e->deadline > at;
+    }
+    qemu_mutex_unlock(&lock);
+    return n;
 }
 
 unsigned vms_aio_pending(void)
@@ -437,14 +638,17 @@ unsigned vms_aio_pending(void)
 }
 
 /*
- * Snapshot record of the queue: the model settings seed, base-ns, per-kib-ns
- * and jitter-ns as u64 each, next_seq u64, count u32, then per entry in
- * queue order: seq u64, deadline u64, ret u32, device path (u32 length and
- * bytes), queue index u32, head u32, in_len u32, status address u64.
+ * Snapshot record of the queue: the model settings seed, base-ns, per-kib-ns,
+ * jitter-ns, eio-read-ppm and eio-write-ppm as u64 each, next_seq u64,
+ * fault_total u64, count u32, then per entry in queue order: seq u64,
+ * deadline u64, ret u32, device path (u32 length and bytes), queue index u32,
+ * head u32, in_len u32, status address u64, offset u64, bytes u64, kind u32,
+ * fault u8, undo length u64 (0 or bytes) and the undo bytes.
  * Only virtio-blk requests without merging (request-merging=off) on a split
- * ring are supported. Save fails for any other request, or for a request the
- * host has not finished (stop drains them, so this does not occur after a
- * stop). A restored entry is saved again from its own fields.
+ * ring are supported. Save fails for any other request, for a request that
+ * no vCPU submitted (HMP qemu-io), or for a request the host has not
+ * finished (stop drains them, so this does not occur after a stop). A
+ * restored entry is saved again from its own fields.
  *
  * A failed request gets its device error policy here: "ignore" saves ret 0,
  * "report" keeps ret, and "stop" fails the save, because the restored release
@@ -462,6 +666,11 @@ static bool save_entry(QEMUFile *f, Entry *e, Error **errp)
     if (!qatomic_load_acquire(&e->ready)) {
         error_setg(errp, "vms: request seq=%" PRIu64 " is not finished on the "
                    "host", e->seq);
+        return false;
+    }
+    if (e->acb && !e->vcpu) {
+        error_setg(errp, "vms: request seq=%" PRIu64 " did not come from a "
+                   "vCPU (a debug request); save is not supported", e->seq);
         return false;
     }
     if (e->acb) {
@@ -517,6 +726,51 @@ static bool save_entry(QEMUFile *f, Entry *e, Error **errp)
     qemu_put_be32(f, head);
     qemu_put_be32(f, in_len);
     qemu_put_be64(f, status_addr);
+    qemu_put_be64(f, e->offset);
+    qemu_put_be64(f, e->bytes);
+    qemu_put_be32(f, e->kind);
+    qemu_put_byte(f, e->fault);
+    qemu_put_be64(f, e->undo ? e->bytes : 0);
+    if (e->undo) {
+        qemu_put_buffer(f, e->undo, e->bytes);
+    }
+    return true;
+}
+
+/*
+ * Writes the kept writes with their undo bytes to the crash file, so a crash
+ * restore can lose or tear them on a copy of the disk.
+ */
+static bool crash_write(Error **errp)
+{
+    g_autoptr(GByteArray) b = g_byte_array_new();
+    uint32_t n = 0;
+    uint8_t w[8];
+
+    g_byte_array_append(b, (const uint8_t *)CRASH_MAGIC, 8);
+    stl_le_p(w, CRASH_VERSION);
+    g_byte_array_append(b, w, 4);
+    g_byte_array_append(b, w, 4);
+    for (GList *l = queue; l; l = l->next) {
+        Entry *e = l->data;
+
+        if (!e->undo) {
+            continue;
+        }
+        n++;
+        stq_le_p(w, e->seq);
+        g_byte_array_append(b, w, 8);
+        stq_le_p(w, e->offset);
+        g_byte_array_append(b, w, 8);
+        stq_le_p(w, e->bytes);
+        g_byte_array_append(b, w, 8);
+        g_byte_array_append(b, e->undo, e->bytes);
+    }
+    stl_le_p(b->data + 12, n);
+    if (!g_file_set_contents(crash_file, (const char *)b->data, b->len, NULL)) {
+        error_setg(errp, "vms: write crash file '%s'", crash_file);
+        return false;
+    }
     return true;
 }
 
@@ -540,13 +794,20 @@ static bool queue_save(QEMUFile *f, void *pv, size_t size,
     qemu_put_be64(f, model->base_ns);
     qemu_put_be64(f, model->per_kib_ns);
     qemu_put_be64(f, model->jitter_ns);
+    qemu_put_be64(f, model->eio_read_ppm);
+    qemu_put_be64(f, model->eio_write_ppm);
     qemu_put_be64(f, next_seq);
+    qemu_put_be64(f, fault_total);
     qemu_put_be32(f, n);
     for (GList *l = queue; l && n; l = l->next) {
         if (!save_entry(f, l->data, errp)) {
             qemu_mutex_unlock(&lock);
             return false;
         }
+    }
+    if (crash_file && !crash_write(errp)) {
+        qemu_mutex_unlock(&lock);
+        return false;
     }
     qemu_mutex_unlock(&lock);
     if (trace) {
@@ -562,10 +823,12 @@ static bool queue_load(QEMUFile *f, void *pv, size_t size,
                        const VMStateField *field, Error **errp)
 {
     static const char *const names[] = {
-        "seed", "base-ns", "per-kib-ns", "jitter-ns"
+        "seed", "base-ns", "per-kib-ns", "jitter-ns", "eio-read-ppm",
+        "eio-write-ppm"
     };
     const uint64_t here[] = {
-        model->seed, model->base_ns, model->per_kib_ns, model->jitter_ns
+        model->seed, model->base_ns, model->per_kib_ns, model->jitter_ns,
+        model->eio_read_ppm, model->eio_write_ppm
     };
     unsigned n;
 
@@ -584,11 +847,12 @@ static bool queue_load(QEMUFile *f, void *pv, size_t size,
     }
     qemu_mutex_lock(&lock);
     next_seq = qemu_get_be64(f);
+    fault_total = qemu_get_be64(f);
     n = qemu_get_be32(f);
     for (unsigned i = 0; i < n; i++) {
         Entry *e = g_new0(Entry, 1);
         uint32_t len, qidx;
-        uint64_t deadline;
+        uint64_t deadline, offset, bytes, undo;
         g_autofree char *path = NULL;
         Object *obj;
 
@@ -611,6 +875,25 @@ static bool queue_load(QEMUFile *f, void *pv, size_t size,
         e->head = qemu_get_be32(f);
         e->in_len = qemu_get_be32(f);
         e->status_addr = qemu_get_be64(f);
+        offset = qemu_get_be64(f);
+        bytes = qemu_get_be64(f);
+        e->kind = qemu_get_be32(f);
+        e->fault = qemu_get_byte(f);
+        undo = qemu_get_be64(f);
+        if (offset > INT64_MAX || bytes > BDRV_REQUEST_MAX_BYTES ||
+            (undo && undo != bytes) || undo > UNDO_MAX - undo_total) {
+            error_setg(errp, "vms: request seq=%" PRIu64 " at %" PRIu64
+                       " of %" PRIu64 " bytes, undo %" PRIu64 " in snapshot",
+                       e->seq, offset, bytes, undo);
+            goto fail;
+        }
+        e->offset = offset;
+        e->bytes = bytes;
+        if (undo) {
+            e->undo = g_malloc(undo);
+            qemu_get_buffer(f, e->undo, undo);
+            undo_total += undo;
+        }
         obj = object_resolve_path_type(path, TYPE_VIRTIO_BLK, NULL);
         if (!obj || qidx >= VIRTIO_QUEUE_MAX ||
             !virtio_queue_get_num(VIRTIO_DEVICE(obj), qidx)) {
@@ -624,6 +907,10 @@ static bool queue_load(QEMUFile *f, void *pv, size_t size,
         queue = g_list_insert_sorted(queue, e, entry_cmp);
         continue;
 fail:
+        if (e->undo) {
+            undo_total -= e->bytes;
+            g_free(e->undo);
+        }
         g_free(e);
         qemu_mutex_unlock(&lock);
         return false;
@@ -645,8 +932,8 @@ static const VMStateInfo queue_info = {
 
 static const VMStateDescription vmstate_aio = {
     .name = "vms-aio",
-    .version_id = 2,
-    .minimum_version_id = 2,
+    .version_id = 4,
+    .minimum_version_id = 4,
     .fields = (const VMStateField[]) {
         {
             .name = "queue",
@@ -679,6 +966,7 @@ struct VmsAioModelObject {
     Object parent_obj;
     VmsAioModel s;
     char *trace;
+    char *crash_file;
     bool strict;
     bool done;
 };
@@ -720,6 +1008,23 @@ static void trace_set(Object *obj, const char *value, Error **errp)
     }
     g_free(o->trace);
     o->trace = g_strdup(value);
+}
+
+static char *crash_file_get(Object *obj, Error **errp)
+{
+    return g_strdup(VMS_AIO_MODEL(obj)->crash_file);
+}
+
+static void crash_file_set(Object *obj, const char *value, Error **errp)
+{
+    VmsAioModelObject *o = VMS_AIO_MODEL(obj);
+
+    if (o->done) {
+        error_setg(errp, "vms: crash-file is fixed after start");
+        return;
+    }
+    g_free(o->crash_file);
+    o->crash_file = g_strdup(value);
 }
 
 static bool strict_get(Object *obj, Error **errp)
@@ -771,6 +1076,11 @@ static void model_complete(UserCreatable *uc, Error **errp)
                    (uint64_t)MAX_REQUEST_KIB);
         return;
     }
+    if (o->s.eio_read_ppm > PPM || o->s.eio_write_ppm > PPM) {
+        error_setg(errp, "vms: vms-aio-model eio-read-ppm and eio-write-ppm "
+                   "must be at most %d", PPM);
+        return;
+    }
     if (o->trace && *o->trace) {
         trace = fopen(o->trace, "w");
         if (!trace) {
@@ -782,6 +1092,9 @@ static void model_complete(UserCreatable *uc, Error **errp)
     qemu_mutex_init(&lock);
     table = g_hash_table_new(g_direct_hash, g_direct_equal);
     strict = o->strict;
+    if (o->crash_file && *o->crash_file) {
+        crash_file = o->crash_file;
+    }
     model = &o->s;
     vmstate_register(NULL, 0, &vmstate_aio, model);
     qemu_register_shutdown_notifier(&shutdown_notifier);
@@ -807,6 +1120,8 @@ static void model_class_init(ObjectClass *oc, const void *data)
         { "base-ns", offsetof(VmsAioModel, base_ns) },
         { "per-kib-ns", offsetof(VmsAioModel, per_kib_ns) },
         { "jitter-ns", offsetof(VmsAioModel, jitter_ns) },
+        { "eio-read-ppm", offsetof(VmsAioModel, eio_read_ppm) },
+        { "eio-write-ppm", offsetof(VmsAioModel, eio_write_ppm) },
     };
 
     ucc->complete = model_complete;
@@ -816,6 +1131,8 @@ static void model_class_init(ObjectClass *oc, const void *data)
                                   prop_set, NULL, (void *)nums[i].off);
     }
     object_class_property_add_str(oc, "trace", trace_get, trace_set);
+    object_class_property_add_str(oc, "crash-file", crash_file_get,
+                                  crash_file_set);
     object_class_property_add_bool(oc, "strict", strict_get, strict_set);
 }
 

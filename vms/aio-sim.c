@@ -81,6 +81,8 @@ static QEMUTimer *timer;
 static uint64_t next_seq;
 /* Set when the process exits (shutdown request with action poweroff). */
 static bool exiting;
+/* strict=on: a request the model cannot keep, or a cancel, ends QEMU. */
+static bool strict;
 
 static uint64_t mix(uint64_t x)
 {
@@ -205,49 +207,79 @@ static void fire(void *opaque)
 }
 
 /*
- * Returns the device of blk when the model can keep its requests: a
- * virtio-blk device in the main AioContext, with request-merging and ioeventfd
- * off, on a split ring without in-order, without SCSI passthrough (an ioctl
- * request has another opaque type). With ioeventfd on, a stop drains the
- * backend and would release the requests that a snapshot must keep. Other
- * requests complete on the upstream path.
+ * Returns NULL when the model can keep the requests of blk, else the reason
+ * it cannot: the model keeps only a virtio-blk device in the main AioContext,
+ * with request-merging and ioeventfd off, on a split ring without in-order,
+ * without SCSI passthrough (an ioctl request has another opaque type). With
+ * ioeventfd on, a stop drains the backend and would release the requests that
+ * a snapshot must keep. Other requests complete on the upstream path.
  */
-static VirtIODevice *holdable(BlockBackend *blk)
+static const char *unholdable(BlockBackend *blk)
 {
     DeviceState *dev = blk_get_attached_dev(blk);
     VirtIODevice *vdev;
 
-    if (!dev || !object_dynamic_cast(OBJECT(dev), TYPE_VIRTIO_BLK) ||
-        VIRTIO_BLK(dev)->conf.request_merging ||
-        blk_get_aio_context(blk) != qemu_get_aio_context()) {
+#ifdef CONFIG_VMS_TEST_HOOKS
+    /* Negative test only: VMS_AIO_HOLD_ANY keeps the requests of any device. */
+    if (getenv("VMS_AIO_HOLD_ANY")) {
         return NULL;
+    }
+#endif
+    if (!dev || !object_dynamic_cast(OBJECT(dev), TYPE_VIRTIO_BLK)) {
+        return "not virtio-blk";
+    }
+    if (VIRTIO_BLK(dev)->conf.request_merging) {
+        return "request-merging on";
+    }
+    if (blk_get_aio_context(blk) != qemu_get_aio_context()) {
+        return "not in the main AioContext";
     }
     vdev = VIRTIO_DEVICE(dev);
-    if (virtio_vdev_has_feature(vdev, VIRTIO_F_RING_PACKED) ||
-        virtio_vdev_has_feature(vdev, VIRTIO_F_IN_ORDER) ||
-        virtio_device_ioeventfd_enabled(vdev) ||
-        virtio_has_feature(vdev->host_features, VIRTIO_BLK_F_SCSI)) {
-        return NULL;
+    if (virtio_vdev_has_feature(vdev, VIRTIO_F_RING_PACKED)) {
+        return "packed ring";
     }
-    return vdev;
+    if (virtio_vdev_has_feature(vdev, VIRTIO_F_IN_ORDER)) {
+        return "in-order";
+    }
+    if (virtio_device_ioeventfd_enabled(vdev)) {
+        return "ioeventfd on";
+    }
+    if (virtio_has_feature(vdev->host_features, VIRTIO_BLK_F_SCSI)) {
+        return "SCSI passthrough";
+    }
+    return NULL;
+}
+
+/* Ends QEMU for a request that the model cannot handle under strict=on. */
+static void strict_exit(BlockBackend *blk, const char *what, const char *why)
+{
+    DeviceState *dev = blk_get_attached_dev(blk);
+
+    error_report("vms: strict vms-aio-model: %s on blk=%s dev=%s: %s", what,
+                 blk_name(blk), dev ? object_get_typename(OBJECT(dev)) : "none",
+                 why);
+    exit(VMS_AIO_EXIT_STRICT);
 }
 
 void vms_aio_submit(void *acb, int64_t bytes, BlockBackend *blk,
                     void (*cb)(void *opaque, int ret), void *opaque)
 {
     Entry *e;
-    VirtIODevice *vdev;
+    DeviceState *dev;
+    const char *why;
     uint64_t lat;
     int64_t now;
 
     if (!model) {
         return;
     }
-    vdev = holdable(blk);
-    if (!vdev) {
+    why = unholdable(blk);
+    if (why) {
+        if (strict) {
+            strict_exit(blk, "request the model cannot keep", why);
+        }
         if (trace) {
-            DeviceState *dev = blk_get_attached_dev(blk);
-
+            dev = blk_get_attached_dev(blk);
             fprintf(trace, "pass bytes=%" PRId64 " blk=%s dev=%s\n", bytes,
                     blk_name(blk),
                     dev ? object_get_typename(OBJECT(dev)) : "none");
@@ -255,13 +287,15 @@ void vms_aio_submit(void *acb, int64_t bytes, BlockBackend *blk,
         }
         return;
     }
+    dev = blk_get_attached_dev(blk);
     e = g_new0(Entry, 1);
     qemu_mutex_lock(&lock);
     e->acb = acb;
     e->blk = blk;
     e->cb = cb;
     e->opaque = opaque;
-    e->vdev = vdev;
+    e->vdev = dev && object_dynamic_cast(OBJECT(dev), TYPE_VIRTIO_DEVICE) ?
+              VIRTIO_DEVICE(dev) : NULL;
     e->seq = next_seq++;
     /* The block layer rejects a larger request later; clamp to the bound. */
     lat = model->base_ns + model->per_kib_ns *
@@ -339,6 +373,7 @@ static void cancel_bh(void *opaque)
 /*
  * A kept request completes now, with the result of the host. A request the
  * host has not finished leaves the model and completes on the upstream path.
+ * Both complete at a host-chosen time, so strict=on ends QEMU instead.
  */
 void vms_aio_cancel_async(BlockAIOCB *acb)
 {
@@ -352,6 +387,10 @@ void vms_aio_cancel_async(BlockAIOCB *acb)
     if (!e || e->taken) {
         qemu_mutex_unlock(&lock);
         return;
+    }
+    if (strict) {
+        qemu_mutex_unlock(&lock);
+        strict_exit(e->blk, "cancel of a kept request", "cancel");
     }
     queue = g_list_remove(queue, e);
     arm_locked();
@@ -626,6 +665,7 @@ struct VmsAioModelObject {
     Object parent_obj;
     VmsAioModel s;
     char *trace;
+    bool strict;
     bool done;
 };
 
@@ -666,6 +706,22 @@ static void trace_set(Object *obj, const char *value, Error **errp)
     }
     g_free(o->trace);
     o->trace = g_strdup(value);
+}
+
+static bool strict_get(Object *obj, Error **errp)
+{
+    return VMS_AIO_MODEL(obj)->strict;
+}
+
+static void strict_set(Object *obj, bool value, Error **errp)
+{
+    VmsAioModelObject *o = VMS_AIO_MODEL(obj);
+
+    if (o->done) {
+        error_setg(errp, "vms: strict is fixed after start");
+        return;
+    }
+    o->strict = value;
 }
 
 /* Returns false when the worst-case latency is above MAX_LATENCY_NS. */
@@ -711,6 +767,7 @@ static void model_complete(UserCreatable *uc, Error **errp)
     o->done = true;
     qemu_mutex_init(&lock);
     table = g_hash_table_new(g_direct_hash, g_direct_equal);
+    strict = o->strict;
     model = &o->s;
     vmstate_register(NULL, 0, &vmstate_aio, model);
     qemu_register_shutdown_notifier(&shutdown_notifier);
@@ -745,6 +802,7 @@ static void model_class_init(ObjectClass *oc, const void *data)
                                   prop_set, NULL, (void *)nums[i].off);
     }
     object_class_property_add_str(oc, "trace", trace_get, trace_set);
+    object_class_property_add_bool(oc, "strict", strict_get, strict_set);
 }
 
 static const TypeInfo model_info = {

@@ -2,7 +2,7 @@
  * Virtual-time completion of block requests.
  *
  * With the object "-object vms-aio-model,id=<id>,seed=<n>,base-ns=<n>,
- * per-kib-ns=<n>,jitter-ns=<n>[,trace=<path>]" present, every request issued
+ * per-kib-ns=<n>,jitter-ns=<n>[,trace=<path>][,strict=on]" present, every request issued
  * through the block backend completes at a deadline on the virtual clock
  * instead of when the host finishes it. The deadline depends only on the model settings and the request
  * order, so the guest sees the same completion times in every run.
@@ -11,20 +11,23 @@
  * AioContext, with request-merging and ioeventfd off, on a split ring without
  * in-order and without SCSI passthrough. Other requests (IDE, SCSI, NVMe, other AioContexts)
  * complete on the upstream path at host time; the trace shows them as "pass".
+ * With strict=on, such a request ends QEMU with status VMS_AIO_EXIT_STRICT.
  * A debug request on a kept backend (HMP qemu-io) is not told apart.
  *
  * Drain: after the backend is quiesced, a drain while the VM runs releases the
  * kept requests of that backend only, and waits for the host to finish them.
  * A drain of all backends while the VM is stopped releases nothing. A drain of
  * one backend by its device (blk_drain: reset, unplug) releases in every run
- * state. A cancel releases the request now. The trace marks
+ * state. A cancel releases the request now; with strict=on it ends QEMU with
+ * status VMS_AIO_EXIT_STRICT. The trace marks
  * each release before the deadline with "early=<reason>".
  *
  * Snapshot: section "vms-aio" holds the model settings, next_seq and the kept
  * requests with their deadlines, so a restored VM completes them at the same
  * virtual times. A load under other model settings fails.
  * In a build with vms-test-hooks, VMS_AIO_SAVE_SKIP set writes no kept
- * requests (a negative test only).
+ * requests, and VMS_AIO_HOLD_ANY keeps the requests of any device (negative
+ * tests only).
  *
  * The object must be on the command line and only one is allowed. Its
  * settings cannot change after start. The worst-case latency of the largest
@@ -37,6 +40,12 @@
 #define VMS_AIO_SIM_H
 
 #include "qemu/aiocb.h"
+
+/*
+ * Exit status for a request that strict=on refuses. It is even, so the guest
+ * exit device (odd values only) cannot give it.
+ */
+#define VMS_AIO_EXIT_STRICT 122
 
 /* Registers a request before it starts. Call it from the issuing thread. */
 void vms_aio_submit(void *acb, int64_t bytes, BlockBackend *blk,

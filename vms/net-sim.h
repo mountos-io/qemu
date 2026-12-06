@@ -11,8 +11,8 @@
  * "-object vms-net-link,id=<id>,sock=<path>,vm=<id>,hub=<hub id>" sets the
  * link. restore=on is for a VM that starts from a snapshot (-incoming).
  * trace=<path> writes a trace of each barrier, sent frame and received frame.
- * timeout-ms=<n> is the longest wait for data from the controller. When it
- * passes, QEMU exits with status VMS_NET_EXIT_STALL. Zero (the default) gives
+ * timeout-ms=<n> is the longest wait for data from the controller, and for
+ * the controller to read a message the VM sends. When it passes, QEMU exits with status VMS_NET_EXIT_STALL. Zero (the default) gives
  * 10 minutes for the start waits (first GO, RESTORE, GO at resume) and, at a
  * barrier, 100 times the longest slice so far in host time, at least 1 minute.
  * The object must be on the command line, only one is allowed, and its
@@ -27,8 +27,9 @@
  *   GO (controller to VM): until_ns u64, n u32, then n times
  *     t_ns u64, src_vm u32, src_seq u64, len u32, bytes
  *     until_ns must lie after the virtual clock and after the last until_ns.
- *     A frame must have t_ns at or after the virtual clock. Else the VM
- *     exits with status 1.
+ *     A frame must have t_ns at or after the virtual clock and before
+ *     until_ns. Else the VM exits with status 1. On restore=on the clock
+ *     checks of the first GO use the clock that the snapshot loads.
  *   DONE (VM to controller): at_ns u64, n u32, tx_dropped u64, then n times
  *     t_ns u64, seq u64, len u32, bytes
  *     tx_dropped counts the frames the link dropped for its limits (a frame

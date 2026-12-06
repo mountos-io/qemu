@@ -70,6 +70,13 @@ static uint64_t tx_seq;
 static uint64_t tx_dropped;
 static bool gone;
 static bool restore;
+/*
+ * restore=on reads the first GO before the snapshot loads the clock. Its
+ * clock checks wait for the first start (state_change); go_min_t is the
+ * earliest frame time of that GO.
+ */
+static bool restore_pending;
+static int64_t go_min_t;
 static uint32_t timeout_ms;
 /* Host time of the open slice and the longest slice so far. Only bounds a wait. */
 static int64_t slice_wall_start;
@@ -116,34 +123,39 @@ static int64_t wait_limit_ms(void)
                slice_wall_max / SCALE_MS * BARRIER_WAIT_SLICES);
 }
 
-static void stall_exit(int64_t limit)
+static void stall_exit(int64_t limit, bool write)
 {
-    error_report("vms: no data from controller %s for %" PRId64 " ms (vm=%u)",
-                 sock_path, limit, vm_id);
+    if (write) {
+        error_report("vms: controller %s does not read for %" PRId64
+                     " ms (vm=%u)", sock_path, limit, vm_id);
+    } else {
+        error_report("vms: no data from controller %s for %" PRId64
+                     " ms (vm=%u)", sock_path, limit, vm_id);
+    }
     if (trace) {
-        fprintf(trace, "stall limit_ms=%" PRId64 "\n", limit);
+        fprintf(trace, "stall limit_ms=%" PRId64 " write=%d\n", limit, write);
         fflush(trace);
     }
     exit(VMS_NET_EXIT_STALL);
 }
 
 /*
- * Waits until the socket has data or the limit passes. The BQL is held, so a
- * controller that does not answer would block the main loop and every
- * signal for good.
+ * Waits until the socket can be read (POLLIN) or written (POLLOUT), or the
+ * limit passes. The BQL is held, so a controller that does not answer or
+ * does not read would block the main loop and every signal for good.
  */
-static void wait_readable(void)
+static void wait_ready(short events)
 {
     int64_t limit = wait_limit_ms();
     int64_t end = qemu_clock_get_ns(QEMU_CLOCK_REALTIME) + limit * SCALE_MS;
-    struct pollfd p = { .fd = fd, .events = POLLIN };
+    struct pollfd p = { .fd = fd, .events = events };
 
     for (;;) {
         int64_t left = end - qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
         int n;
 
         if (left <= 0) {
-            stall_exit(limit);
+            stall_exit(limit, events == POLLOUT);
         }
         n = poll(&p, 1, MIN((left + SCALE_MS - 1) / SCALE_MS, INT_MAX));
         if (n > 0) {
@@ -164,7 +176,7 @@ static void read_full(void *buf, size_t len)
     while (len) {
         ssize_t n;
 
-        wait_readable();
+        wait_ready(POLLIN);
         n = read(fd, p, len);
         if (n < 0 && (errno == EINTR || errno == EAGAIN)) {
             continue;
@@ -179,17 +191,36 @@ static void read_full(void *buf, size_t len)
     }
 }
 
-/* Sends one message. The first 5 bytes of msg are kept for the header. */
+/*
+ * Sends one message. The first 5 bytes of msg are kept for the header. The
+ * socket is nonblocking, so a controller that does not read ends the VM at
+ * the wait limit.
+ */
 static void send_msg(GByteArray *msg, uint8_t type)
 {
     uint32_t len = cpu_to_le32(msg->len - 4);
+    const uint8_t *p = msg->data;
+    size_t left = msg->len;
 
     memcpy(msg->data, &len, 4);
     msg->data[4] = type;
-    if (qemu_write_full(fd, msg->data, msg->len) != msg->len) {
-        error_report("vms: write to controller %s failed (vm=%u): %s",
-                     sock_path, vm_id, strerror(errno));
-        exit(1);
+    while (left) {
+        ssize_t n = send(fd, p, left, MSG_NOSIGNAL);
+
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            wait_ready(POLLOUT);
+            continue;
+        }
+        if (n <= 0) {
+            error_report("vms: write to controller %s failed (vm=%u): %s",
+                         sock_path, vm_id, n ? strerror(errno) : "no progress");
+            exit(1);
+        }
+        p += n;
+        left -= n;
     }
 }
 
@@ -248,6 +279,30 @@ static void bad_go(uint32_t len)
 }
 
 /*
+ * The slice end must lie after the clock, else the barrier fires at once.
+ * The barrier fires at the last slice end, so the clock is never below it:
+ * this also keeps the slice end from going down. A frame must not be before
+ * the clock.
+ */
+static void check_until(uint64_t next, int64_t now, const char *clock)
+{
+    if (next > INT64_MAX || (int64_t)next <= now) {
+        error_report("vms: GO until=%" PRIu64 " is not after %snow=%" PRId64
+                     " (vm=%u)", next, clock, now, vm_id);
+        exit(1);
+    }
+}
+
+static void check_frame(uint64_t t, int64_t now, const char *clock)
+{
+    if (t > INT64_MAX || (int64_t)t < now) {
+        error_report("vms: GO frame t=%" PRIu64 " is before %snow=%" PRId64
+                     " (vm=%u)", t, clock, now, vm_id);
+        exit(1);
+    }
+}
+
+/*
  * Reads the GO body of "left" bytes. Sets the next slice end and queues its
  * frames. The frames must use the body exactly, else the stream is out of
  * step with the controller.
@@ -259,19 +314,15 @@ static void read_go_body(uint32_t left)
     uint64_t next;
     uint32_t n;
 
+    /* Before the load the clock is not known: check only the range. */
+    if (restore_pending) {
+        now = INT64_MIN;
+        go_min_t = INT64_MAX;
+    }
     read_full(hdr, sizeof(hdr));
     left -= sizeof(hdr);
-    /*
-     * The slice end must lie after the clock, else the barrier fires at once.
-     * The barrier fires at the last slice end, so the clock is never below it:
-     * this also keeps the slice end from going down.
-     */
     next = ldq_le_p(hdr);
-    if (next > INT64_MAX || (int64_t)next <= now) {
-        error_report("vms: GO until=%" PRIu64 " is not after now=%" PRId64
-                     " (vm=%u)", next, now, vm_id);
-        exit(1);
-    }
+    check_until(next, now, "");
     until = next;
     n = ldl_le_p(hdr + 8);
     if (n > left / 24) {
@@ -298,11 +349,19 @@ static void read_go_body(uint32_t left)
         }
         left -= len;
         r = g_malloc(sizeof(*r) + len);
-        r->t = ldq_le_p(h);
-        if (r->t > INT64_MAX || (int64_t)r->t < now) {
-            error_report("vms: GO frame t=%" PRIu64 " is before now=%" PRId64
-                         " (vm=%u)", r->t, now, vm_id);
+        check_frame(ldq_le_p(h), now, "");
+        /*
+         * A frame lies inside its slice: rx_queue is not in the snapshot, so
+         * it must be empty at every slice end.
+         */
+        if (ldq_le_p(h) >= next) {
+            error_report("vms: GO frame t=%" PRIu64 " is not before until=%"
+                         PRIu64 " (vm=%u)", ldq_le_p(h), next, vm_id);
             exit(1);
+        }
+        r->t = ldq_le_p(h);
+        if (restore_pending) {
+            go_min_t = MIN(go_min_t, r->t);
         }
         r->src_vm = ldl_le_p(h + 8);
         r->src_seq = ldq_le_p(h + 12);
@@ -542,6 +601,14 @@ static void state_change(void *opaque, bool running, RunState state)
     }
     if (running) {
         vms_icount_hold(false);
+    }
+    if (running && restore_pending) {
+        /* The snapshot has loaded the clock; check the first GO against it. */
+        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+        restore_pending = false;
+        check_until(until, now, "the restored clock ");
+        check_frame(go_min_t, now, "the restored clock ");
     }
     if (running && stopped && !gone) {
         stopped = false;
@@ -942,6 +1009,11 @@ void vms_net_attach(int hub_id, NetClientState *port)
                           sock_path, vm_id);
         exit(1);
     }
+    if (!qemu_set_blocking(fd, false, &err)) {
+        error_reportf_err(err, "vms: controller socket %s (vm=%u): ",
+                          sock_path, vm_id);
+        exit(1);
+    }
     msg = new_msg();
     put32(msg, vm_id);
     g_byte_array_append(msg, (uint8_t[]){ VERSION, 0 }, 2);
@@ -968,6 +1040,7 @@ void vms_net_attach(int hub_id, NetClientState *port)
         }
     }
 
+    restore_pending = restore;
     tx_buf = g_byte_array_new();
     barrier = timer_new_ns(QEMU_CLOCK_VIRTUAL, barrier_fire, NULL);
     rx_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, rx_fire, NULL);

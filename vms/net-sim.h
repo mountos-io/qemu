@@ -14,7 +14,10 @@
  * timeout-ms=<n> is the longest wait for data from the controller, and for
  * the controller to read a message the VM sends. When it passes, QEMU exits with status VMS_NET_EXIT_STALL. Zero (the default) gives
  * 10 minutes for the start waits (first GO, RESTORE, GO at resume) and, at a
- * barrier, 100 times the longest slice so far in host time, at least 1 minute.
+ * barrier, 100 times the longest slice so far in host time while the VM
+ * runs, at least 1 minute. A host signal (SIGTERM, SIGINT, SIGHUP) during a
+ * wait for controller data ends QEMU with status 1, also while a vCPU holds
+ * the big lock.
  * The object must be on the command line, only one is allowed, and its
  * settings cannot change after start.
  *

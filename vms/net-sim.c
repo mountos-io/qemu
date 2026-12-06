@@ -38,6 +38,8 @@ enum {
     /* A barrier wait is at least this long, and at least this many slices. */
     BARRIER_WAIT_MIN_MS = 60 * 1000,
     BARRIER_WAIT_SLICES = 100,
+    /* A wait looks for a host signal at least this often. */
+    WAIT_STEP_MS = 100,
     MAX_FRAME = 65536,
     /* Per-slice limits keep DONE well inside its u32 length. */
     MAX_SLICE_FRAMES = 4096,
@@ -142,7 +144,10 @@ static void stall_exit(int64_t limit, bool write)
 /*
  * Waits until the socket can be read (POLLIN) or written (POLLOUT), or the
  * limit passes. The BQL is held, so a controller that does not answer or
- * does not read would block the main loop and every signal for good.
+ * does not read would block the main loop and every signal for good. A host
+ * signal (SIGTERM, SIGINT, SIGHUP) only sets a shutdown request that the
+ * main loop cannot act on, so a wait for data also ends QEMU at that request.
+ * A wait to write does not: BYE goes out after a host request too.
  */
 static void wait_ready(short events)
 {
@@ -157,7 +162,12 @@ static void wait_ready(short events)
         if (left <= 0) {
             stall_exit(limit, events == POLLOUT);
         }
-        n = poll(&p, 1, MIN((left + SCALE_MS - 1) / SCALE_MS, INT_MAX));
+        if (events == POLLIN && qemu_force_shutdown_requested()) {
+            error_report("vms: host shutdown request while waiting for "
+                         "controller %s (vm=%u)", sock_path, vm_id);
+            exit(1);
+        }
+        n = poll(&p, 1, MIN((left + SCALE_MS - 1) / SCALE_MS, WAIT_STEP_MS));
         if (n > 0) {
             return;
         }
@@ -601,6 +611,12 @@ static void state_change(void *opaque, bool running, RunState state)
     }
     if (running) {
         vms_icount_hold(false);
+        /*
+         * A slice counts host time only while the VM runs. A restored VM reads
+         * its first GO before the load, and the wait for the start must not
+         * raise the barrier wait limit.
+         */
+        slice_wall_start = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
     }
     if (running && restore_pending) {
         /* The snapshot has loaded the clock; check the first GO against it. */

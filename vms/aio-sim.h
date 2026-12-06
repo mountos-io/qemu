@@ -16,6 +16,9 @@
  *
  * Drain: after the backend is quiesced, a drain while the VM runs releases the
  * kept requests of that backend only, and waits for the host to finish them.
+ * With strict=on, such a drain that the device did not start (a host
+ * blk_drain from a block job or a QMP block command) ends QEMU with status
+ * VMS_AIO_EXIT_STRICT when it finds a kept request.
  * A drain of all backends while the VM is stopped releases nothing. A drain of
  * one backend by its device (blk_drain: reset, unplug) releases in every run
  * state. A cancel releases the request now; with strict=on it ends QEMU with
@@ -28,6 +31,11 @@
  * In a build with vms-test-hooks, VMS_AIO_SAVE_SKIP set writes no kept
  * requests, and VMS_AIO_HOLD_ANY keeps the requests of any device (negative
  * tests only).
+ *
+ * Exit paths: a strict refusal, a stall exit and a protocol error call exit()
+ * directly, with the big lock held. They skip the QEMU shutdown. A state file
+ * that QEMU writes at that time can be cut short, so a controller must verify
+ * the hash of a state file before it restores from it.
  *
  * The object must be on the command line and only one is allowed. Its
  * settings cannot change after start. The worst-case latency of the largest
@@ -63,6 +71,12 @@ bool vms_aio_hold(void *acb, int ret);
  * or "device" is true (a drain of blk alone). Call it after blk is quiesced.
  */
 void vms_aio_drain(BlockBackend *blk, bool device);
+
+/*
+ * Marks blk_drain of blk (NULL ends it). The drain of the quiesce inside it
+ * is a drain by the device, and strict=on allows it.
+ */
+void vms_aio_device_drain(BlockBackend *blk);
 
 /* The cancel_async of a block backend request. */
 void vms_aio_cancel_async(BlockAIOCB *acb);

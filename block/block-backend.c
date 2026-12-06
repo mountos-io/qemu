@@ -2104,6 +2104,7 @@ void blk_drain(BlockBackend *blk)
     BlockDriverState *bs = blk_bs(blk);
     GLOBAL_STATE_CODE();
 
+    vms_aio_device_drain(blk);
     if (bs) {
         bdrv_ref(bs);
         bdrv_drained_begin(bs);
@@ -2113,6 +2114,7 @@ void blk_drain(BlockBackend *blk)
     AIO_WAIT_WHILE(blk_get_aio_context(blk),
                    qatomic_read(&blk->in_flight) > 0);
     vms_aio_drain(blk, true);
+    vms_aio_device_drain(NULL);
 
     if (bs) {
         bdrv_drained_end(bs);

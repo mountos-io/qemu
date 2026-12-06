@@ -81,6 +81,8 @@ static QEMUTimer *timer;
 static uint64_t next_seq;
 /* Set when the process exits (shutdown request with action poweroff). */
 static bool exiting;
+/* The backend inside blk_drain, set and read in the main loop thread. */
+static BlockBackend *device_drain;
 /* strict=on: a request the model cannot keep, or a cancel, ends QEMU. */
 static bool strict;
 
@@ -347,8 +349,16 @@ bool vms_aio_hold(void *acb, int ret)
  * (reset, unplug) releases in every run state: after it the device resets or
  * frees its queues. At exit (blk_remove_bs drains each backend) nothing is
  * released: a completion writes guest RAM, and the RAM file of a cut must
- * not change after the cut.
+ * not change after the cut. With strict=on, a release of a kept request by a
+ * drain that the device did not start, while the VM runs (a host blk_drain from
+ * a block job or a QMP command), ends QEMU: it would let host timing reach the
+ * guest.
  */
+void vms_aio_device_drain(BlockBackend *blk)
+{
+    device_drain = blk;
+}
+
 void vms_aio_drain(BlockBackend *blk, bool device)
 {
     Entry *e;
@@ -357,6 +367,10 @@ void vms_aio_drain(BlockBackend *blk, bool device)
         return;
     }
     while ((e = take(blk, INT64_MAX))) {
+        if (strict && !device && blk != device_drain) {
+            strict_exit(blk, "early release of a kept request",
+                        "drain started by the host while the VM runs");
+        }
         finish(e, "drain");
     }
 }

@@ -50,14 +50,22 @@
  * write cache: a write that the guest saw complete stays volatile (unflushed)
  * until a flush that the guest submitted after that completion completes
  * without error. A write with FUA (the guest turned the write cache off) is
- * durable at its completion. Each save writes the kept writes and the
+ * durable at its completion; it stays in the file only over an older
+ * unflushed write. A flush that fails leaves the writes it covers stuck, as a
+ * cache that may have lost them: no later flush makes them durable, and a
+ * crash gives them a seeded fate. Each save writes the kept writes and the
  * unflushed writes, with their undo bytes, to that path. A crash restore can
  * then lose or tear each of them on a copy of the disk. Overlapping writes
  * complete in submit order, so a flush that covers a write also covers each
  * older write under it, and the undo of an unflushed write never goes under
- * a newer durable write. The undo bytes of all kept and unflushed writes are
- * at most undo-max-mib (default 64) MiB; above that QEMU ends with status
- * VMS_AIO_EXIT_STRICT and names the limit.
+ * a newer durable or flushed write. The undo bytes of all kept and unflushed
+ * writes are at most undo-max-mib (default 64) MiB; above that QEMU ends with
+ * status VMS_AIO_EXIT_STRICT and names the limit.
+ *
+ * Not modelled: a flush that the error policy ignores (werror=ignore) is a
+ * failed flush to the model, though the guest sees success. A write that
+ * completed before the guest turns the write cache off stays volatile until a
+ * flush, as in QEMU, which does not flush at that change.
  *
  * Drain: after the backend is quiesced, a drain while the VM runs releases the
  * kept requests of that backend only, and waits for the host to finish them.
@@ -125,14 +133,20 @@ void vms_aio_submit(void *acb, int64_t offset, int64_t bytes, int kind,
                     bool fua, BlockBackend *blk,
                     void (*cb)(void *opaque, int ret), void *opaque);
 
+/* The host write of the block backend, called inside its in-flight count. */
+typedef int coroutine_fn VmsAioWriteFn(BlockBackend *blk, int64_t offset,
+                                       int64_t bytes, QEMUIOVector *qiov,
+                                       size_t qiov_offset,
+                                       BdrvRequestFlags flags);
+
 /*
- * Does the host part of the write acb: "bytes" bytes of qiov (or none, for a
- * zero write) at offset of blk. A failed write of the model writes only the
- * units that its fate keeps. Gives the first error.
+ * Does the host part of the write acb with wr: "bytes" bytes of qiov (or
+ * none, for a zero write) at offset of blk. A failed write of the model
+ * writes only the units that its fate keeps. Gives the first error.
  */
 int coroutine_fn vms_aio_write(void *acb, BlockBackend *blk, int64_t offset,
                                int64_t bytes, QEMUIOVector *qiov,
-                               BdrvRequestFlags flags);
+                               BdrvRequestFlags flags, VmsAioWriteFn *wr);
 
 /*
  * Called when the host finishes a request with result ret. Returns true when

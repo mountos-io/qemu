@@ -140,6 +140,11 @@ typedef struct Dirty {
     int64_t offset;
     int64_t bytes;
     bool durable;
+    /*
+     * A flush that covered it failed: the cache may have lost it. No later
+     * flush makes it durable; a crash gives it a seeded fate.
+     */
+    bool stuck;
     uint8_t *undo;
 } Dirty;
 
@@ -164,8 +169,13 @@ static char *crash_file;
 /* Undo bytes of the kept writes and of the dirty writes. */
 static uint64_t undo_total;
 static uint64_t dirty_total;
-/* Released writes with undo bytes that no flush covers, in release order. */
-static GList *dirty;
+/* Bytes of the dirty writes behind a failed flush. */
+static uint64_t stuck_total;
+/*
+ * Released writes with undo bytes that no flush covers, in release order,
+ * and the durable writes over them.
+ */
+static GQueue dirty = G_QUEUE_INIT;
 /* Count of released writes with undo bytes: the "rel" of the last one. */
 static uint64_t released;
 /*
@@ -338,44 +348,88 @@ static void dirty_free(Dirty *d)
 {
     undo_total -= d->bytes;
     dirty_total -= d->bytes;
+    stuck_total -= d->stuck ? d->bytes : 0;
     g_free(d->undo);
     g_free(d);
 }
 
 /*
+ * Caller holds the lock. True when a record of blk before "upto" in the list
+ * (an older write) overlaps offset and bytes; with "stuck", only a stuck one.
+ */
+static bool dirty_under_locked(GList *upto, BlockBackend *blk, int64_t offset,
+                               int64_t bytes, bool stuck)
+{
+    for (GList *l = dirty.head; l != upto; l = l->next) {
+        Dirty *d = l->data;
+
+        if (d->blk == blk && (!stuck || d->stuck) &&
+            d->offset < offset + bytes && offset < d->offset + d->bytes) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
  * Caller holds the lock. A released write with undo bytes stays volatile
  * until a flush covers it; the entry gives its undo bytes to the dirty list.
+ * A durable write (FUA) is a record only over an older record: it keeps the
+ * undo of that write from going under it at a crash.
  */
 static void dirty_add_locked(Entry *e)
 {
-    Dirty *d = g_new0(Dirty, 1);
+    Dirty *d;
 
+    ++released;
+    if (e->fua && !dirty_under_locked(NULL, e->blk, e->offset, e->bytes,
+                                      false)) {
+        undo_total -= e->bytes;
+        g_free(e->undo);
+        e->undo = NULL;
+        return;
+    }
+    d = g_new0(Dirty, 1);
     d->blk = e->blk;
     d->seq = e->seq;
-    d->rel = ++released;
+    d->rel = released;
     d->offset = e->offset;
     d->bytes = e->bytes;
     d->durable = e->fua;
     d->undo = e->undo;
     e->undo = NULL;
     dirty_total += d->bytes;
-    dirty = g_list_append(dirty, d);
+    g_queue_push_tail(&dirty, d);
 }
 
 /*
- * Caller holds the lock. A flush of blk that completed without error makes
- * durable each write of blk released before the flush was submitted.
+ * Caller holds the lock. A flush of blk covers each write of blk released
+ * before the flush was submitted. Without an error it drops them, but a
+ * stuck write stays, and a write over a stuck write stays as durable. With
+ * an error (ok false) it marks them stuck. "upto" UINT64_MAX with ok drops
+ * all records of blk.
  */
-static void dirty_flush_locked(BlockBackend *blk, uint64_t upto)
+static void dirty_flush_locked(BlockBackend *blk, uint64_t upto, bool ok)
 {
-    GList *l = dirty;
+    GList *l = dirty.head;
+    bool all = upto == UINT64_MAX;
 
     while (l) {
         GList *next = l->next;
         Dirty *d = l->data;
 
-        if (d->blk == blk && d->rel <= upto) {
-            dirty = g_list_delete_link(dirty, l);
+        if (d->blk != blk || d->rel > upto) {
+            l = next;
+            continue;
+        }
+        if (!ok) {
+            stuck_total += d->durable || d->stuck ? 0 : d->bytes;
+            d->stuck = d->stuck || !d->durable;
+        } else if (!all && (d->stuck ||
+                   dirty_under_locked(l, blk, d->offset, d->bytes, true))) {
+            d->durable = !d->stuck;
+        } else {
+            g_queue_delete_link(&dirty, l);
             dirty_free(d);
         }
         l = next;
@@ -388,8 +442,8 @@ static void released_one(Entry *e)
     qemu_mutex_lock(&lock);
     if (e->undo && e->kind == VMS_AIO_WRITE) {
         dirty_add_locked(e);
-    } else if (e->kind == VMS_AIO_FLUSH && e->ret == 0) {
-        dirty_flush_locked(e->blk, e->upto);
+    } else if (e->kind == VMS_AIO_FLUSH) {
+        dirty_flush_locked(e->blk, e->upto, e->ret == 0);
     }
     qemu_mutex_unlock(&lock);
 }
@@ -730,9 +784,10 @@ void vms_aio_submit(void *acb, int64_t offset, int64_t bytes, int kind,
             g_autofree char *limit = g_strdup_printf(
                 "%" PRId64 " bytes over the undo-max-mib=%" PRIu64 " limit "
                 "(kept writes hold %" PRIu64 ", unflushed writes %" PRIu64
-                "); the guest must flush more often between cuts, or raise "
-                "undo-max-mib", bytes, model->undo_max_mib,
-                undo_total - dirty_total, dirty_total);
+                ", of them %" PRIu64 " behind a failed flush, which no flush "
+                "frees); the guest must flush more often between cuts, or "
+                "raise undo-max-mib", bytes, model->undo_max_mib,
+                undo_total - dirty_total, dirty_total, stuck_total);
 
             qemu_mutex_unlock(&lock);
             strict_exit(blk, "undo of kept and unflushed writes", limit);
@@ -840,7 +895,7 @@ bool vms_aio_hold(void *acb, int ret)
 
 int coroutine_fn vms_aio_write(void *acb, BlockBackend *blk, int64_t offset,
                                int64_t bytes, QEMUIOVector *qiov,
-                               BdrvRequestFlags flags)
+                               BdrvRequestFlags flags, VmsAioWriteFn *wr)
 {
     Entry *e = NULL;
     int fate = FATE_KEPT;
@@ -858,7 +913,7 @@ int coroutine_fn vms_aio_write(void *acb, BlockBackend *blk, int64_t offset,
         qemu_mutex_unlock(&lock);
     }
     if (fate == FATE_KEPT) {
-        return blk_co_pwritev_part(blk, offset, bytes, qiov, 0, flags);
+        return wr(blk, offset, bytes, qiov, 0, flags);
     }
     if (fate == FATE_LOST) {
         return 0;
@@ -869,8 +924,7 @@ int coroutine_fn vms_aio_write(void *acb, BlockBackend *blk, int64_t offset,
     for (j = 0, pos = 0; j < n; j++, pos = end) {
         end = MIN(bytes, (offset / u + j + 1) * u - offset);
         if (torn_keeps(draw, j, n)) {
-            r = blk_co_pwritev_part(blk, offset + pos, end - pos, qiov,
-                                    qiov ? pos : 0, flags);
+            r = wr(blk, offset + pos, end - pos, qiov, qiov ? pos : 0, flags);
             ret = ret ? ret : r;
         }
     }
@@ -901,7 +955,7 @@ void vms_aio_forget(BlockBackend *blk)
         return;
     }
     qemu_mutex_lock(&lock);
-    dirty_flush_locked(blk, UINT64_MAX);
+    dirty_flush_locked(blk, UINT64_MAX, true);
     qemu_mutex_unlock(&lock);
 }
 
@@ -1040,8 +1094,9 @@ static void put_str(QEMUFile *f, const char *p)
  * fault u8 (1 only for a fault in fault_total), ignored u8 (the error
  * policy ignores ret, so the guest sees success), undo length u64 (0 or bytes)
  * and the undo bytes. Then the unflushed writes: count u32, per write device
- * path, seq u64, rel u64, offset u64, bytes u64, durable u8 and the undo
- * bytes. A load counts each restored fault: the saved fault_total holds it.
+ * path, seq u64, rel u64, offset u64, bytes u64, durable u8, stuck u8 and
+ * the undo bytes. A load counts each restored fault: the saved fault_total
+ * holds it.
  * Only virtio-blk requests without merging (request-merging=off) on a split
  * ring are supported. Save fails for any other request, for a request that
  * no vCPU submitted (HMP qemu-io), or for a request the host has not
@@ -1176,7 +1231,7 @@ static GByteArray *crash_bytes(void)
             n++;
         }
     }
-    for (GList *l = dirty; l; l = l->next) {
+    for (GList *l = dirty.head; l; l = l->next) {
         Dirty *d = l->data;
 
         crash_put(b, d->seq, d->offset, d->bytes,
@@ -1198,9 +1253,11 @@ static bool queue_save(QEMUFile *f, void *pv, size_t size,
     bool skip = false;
 #endif
     g_autoptr(GByteArray) crash = NULL;
-    unsigned n = 0;
+    unsigned n = 0, dirty_n;
+    uint64_t stuck = 0;
 
     qemu_mutex_lock(&lock);
+    dirty_n = dirty.length;
     if (!skip) {
         n = g_list_length(queue);
     }
@@ -1223,8 +1280,8 @@ static bool queue_save(QEMUFile *f, void *pv, size_t size,
             return false;
         }
     }
-    qemu_put_be32(f, g_list_length(dirty));
-    for (GList *l = dirty; l; l = l->next) {
+    qemu_put_be32(f, dirty.length);
+    for (GList *l = dirty.head; l; l = l->next) {
         Dirty *d = l->data;
         g_autofree char *path = blk_path(d->blk);
 
@@ -1234,7 +1291,9 @@ static bool queue_save(QEMUFile *f, void *pv, size_t size,
         qemu_put_be64(f, d->offset);
         qemu_put_be64(f, d->bytes);
         qemu_put_byte(f, d->durable);
+        qemu_put_byte(f, d->stuck);
         qemu_put_buffer(f, d->undo, d->bytes);
+        stuck += d->stuck ? d->bytes : 0;
     }
     if (crash_file) {
         crash = crash_bytes();
@@ -1257,9 +1316,10 @@ static bool queue_save(QEMUFile *f, void *pv, size_t size,
         return false;
     }
     if (trace_on()) {
-        fprintf(trace, "save now=%" PRId64 " next_seq=%" PRIu64 " kept=%u%s\n",
-                qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), next_seq, n,
-                skip ? " skipped" : "");
+        fprintf(trace, "save now=%" PRId64 " next_seq=%" PRIu64
+                " kept=%u dirty=%u stuck=%" PRIu64 "%s\n",
+                qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), next_seq, n, dirty_n,
+                stuck, skip ? " skipped" : "");
         fflush(trace);
     }
     return true;
@@ -1290,7 +1350,7 @@ static bool dirty_load_locked(QEMUFile *f, Error **errp)
         Dirty *d;
         Object *obj;
         uint64_t seq, rel, offset, bytes;
-        bool durable;
+        bool durable, stuck;
 
         if (!path) {
             return false;
@@ -1300,8 +1360,10 @@ static bool dirty_load_locked(QEMUFile *f, Error **errp)
         offset = qemu_get_be64(f);
         bytes = qemu_get_be64(f);
         durable = qemu_get_byte(f);
+        stuck = qemu_get_byte(f);
         obj = object_resolve_path_type(path, TYPE_VIRTIO_BLK, NULL);
-        if (!obj || offset > INT64_MAX || !bytes ||
+        if (!obj || offset > INT64_MAX || !bytes || (durable && stuck) ||
+            offset % BDRV_SECTOR_SIZE || bytes % BDRV_SECTOR_SIZE ||
             bytes > BDRV_REQUEST_MAX_BYTES || rel > released ||
             bytes > model->undo_max_mib * MiB - undo_total) {
             error_setg(errp, "vms: unflushed write seq=%" PRIu64 " at %" PRIu64
@@ -1316,11 +1378,13 @@ static bool dirty_load_locked(QEMUFile *f, Error **errp)
         d->offset = offset;
         d->bytes = bytes;
         d->durable = durable;
+        d->stuck = stuck;
         d->undo = g_malloc(bytes);
         qemu_get_buffer(f, d->undo, bytes);
         undo_total += bytes;
         dirty_total += bytes;
-        dirty = g_list_append(dirty, d);
+        stuck_total += stuck ? bytes : 0;
+        g_queue_push_tail(&dirty, d);
     }
     return true;
 }
@@ -1446,8 +1510,8 @@ static const VMStateInfo queue_info = {
 
 static const VMStateDescription vmstate_aio = {
     .name = "vms-aio",
-    .version_id = 5,
-    .minimum_version_id = 5,
+    .version_id = 6,
+    .minimum_version_id = 6,
     .fields = (const VMStateField[]) {
         {
             .name = "queue",

@@ -1665,7 +1665,7 @@ static void coroutine_fn blk_aio_write_entry(void *opaque)
 
     assert(!qiov || qiov->size == acb->bytes);
     rwco->ret = vms_aio_write(acb, rwco->blk, rwco->offset, acb->bytes,
-                              qiov, rwco->flags);
+                              qiov, rwco->flags, blk_co_do_pwritev_part);
     blk_aio_complete(acb);
 }
 

@@ -148,6 +148,13 @@ bool vms_aio_hold(void *acb, int ret);
 void vms_aio_drain(BlockBackend *blk, bool device);
 
 /*
+ * Drops the unflushed writes of blk at its delete (the device is gone, so the
+ * guest cannot flush them). They leave the crash file and the snapshot. Call
+ * it after the drain of blk, so no kept request of blk is left.
+ */
+void vms_aio_forget(BlockBackend *blk);
+
+/*
  * Marks blk_drain of blk (NULL ends it). The drain of the quiesce inside it
  * is a drain by the device, and strict=on allows it.
  */

@@ -895,6 +895,16 @@ void vms_aio_device_drain(BlockBackend *blk)
     device_drain = blk;
 }
 
+void vms_aio_forget(BlockBackend *blk)
+{
+    if (!model) {
+        return;
+    }
+    qemu_mutex_lock(&lock);
+    dirty_flush_locked(blk, UINT64_MAX);
+    qemu_mutex_unlock(&lock);
+}
+
 void vms_aio_drain(BlockBackend *blk, bool device)
 {
     Entry *e;

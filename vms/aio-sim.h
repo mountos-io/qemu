@@ -57,8 +57,12 @@
  * requests, VMS_AIO_HOLD_ANY keeps the requests of any device,
  * VMS_AIO_READY_DELAY_MS=<n> marks the host part of each write finished n ms
  * of host time later, VMS_AIO_UNCOUNTED counts no fault as after a shutdown
- * request, and VMS_AIO_REPORTED marks each deadline as reported at submit
+ * request, VMS_AIO_REPORTED marks each deadline as reported at submit, and
+ * VMS_AIO_SHUTDOWN_SEQ=<n> makes a guest shutdown request after the submit of
+ * seq n and releases each kept request before the main loop takes it
  * (negative tests only).
+ * The trace ends at the shutdown request: between the request and the stop
+ * the VM runs for a host time, so no line is written in that window.
  *
  * Exit paths: a strict refusal, a stall exit and a protocol error call exit()
  * directly, with the big lock held. They skip the QEMU shutdown. A state file

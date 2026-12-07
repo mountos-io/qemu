@@ -109,6 +109,8 @@ static QEMUTimer *timer;
 static uint64_t next_seq;
 /* Set when the process exits (shutdown request with action poweroff). */
 static bool exiting;
+/* Set at the shutdown notifier, for each shutdown action; never cleared. */
+static bool shut;
 /* The backend inside blk_drain, set and read in the main loop thread. */
 static BlockBackend *device_drain;
 /* strict=on: a request the model cannot keep, or a cancel, ends QEMU. */
@@ -126,6 +128,18 @@ static uint64_t fault_total;
 static int64_t faults_reported;
 /* True while a submit runs. The overlap wait and the undo read poll the main loop. */
 static bool submitting;
+
+/*
+ * The trace ends at the shutdown request, as the vms-net trace does. Between
+ * the request and the stop the VM runs for a host time: an idle warp, a
+ * release, a submit or the stop itself would show it. The vCPU thread sets the
+ * request and the main thread clears it before the notifier sets "shut", each
+ * with the BQL held, and each trace line is written with the BQL held.
+ */
+static bool trace_on(void)
+{
+    return trace && !shut && !qemu_shutdown_requested_get();
+}
 
 static uint64_t mix(uint64_t x)
 {
@@ -251,7 +265,7 @@ static void finish(Entry *e, const char *why)
         qemu_mutex_unlock(&lock);
     }
 
-    if (trace) {
+    if (trace_on()) {
         fprintf(trace, "release seq=%" PRIu64 " now=%" PRId64 " cpu=%d waited=%d", e->seq,
                 qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), current_cpu != NULL, waited);
         if (why) {
@@ -401,6 +415,20 @@ static void nest_bh(void *opaque)
     vms_aio_submit(n, n->offset, n->bytes, VMS_AIO_WRITE, n->blk, nest_cb,
                    NULL);
 }
+
+/*
+ * Negative test only: a guest shutdown request, then a release of each kept
+ * request before the main loop takes the request.
+ */
+static void shutdown_bh(void *opaque)
+{
+    Entry *e;
+
+    qemu_system_shutdown_request(SHUTDOWN_CAUSE_GUEST_SHUTDOWN);
+    while ((e = take(NULL, INT64_MAX))) {
+        finish(e, "hook");
+    }
+}
 #endif
 
 void vms_aio_submit(void *acb, int64_t offset, int64_t bytes, int kind,
@@ -421,7 +449,7 @@ void vms_aio_submit(void *acb, int64_t offset, int64_t bytes, int kind,
         if (strict) {
             strict_exit(blk, "request the model cannot keep", why);
         }
-        if (trace) {
+        if (trace_on()) {
             dev = blk_get_attached_dev(blk);
             fprintf(trace, "pass bytes=%" PRId64 " blk=%s dev=%s\n", bytes,
                     blk_name(blk),
@@ -441,7 +469,7 @@ void vms_aio_submit(void *acb, int64_t offset, int64_t bytes, int kind,
         if (strict) {
             strict_exit(blk, "nested submit", "submit during a submit poll");
         }
-        if (trace) {
+        if (trace_on()) {
             fprintf(trace, "pass bytes=%" PRId64 " blk=%s nested=1\n", bytes,
                     blk_name(blk));
             fflush(trace);
@@ -501,7 +529,7 @@ void vms_aio_submit(void *acb, int64_t offset, int64_t bytes, int kind,
      */
     x = overlap_locked(blk, offset, bytes, kind, false);
     if (x) {
-        if (trace) {
+        if (trace_on()) {
             fprintf(trace, "overlap seq=%" PRIu64 " on=%" PRIu64 "\n", e->seq,
                     x->seq);
             fflush(trace);
@@ -542,7 +570,7 @@ void vms_aio_submit(void *acb, int64_t offset, int64_t bytes, int kind,
         faults_reported = MAX(faults_reported, e->deadline);
     }
 #endif
-    if (trace) {
+    if (trace_on()) {
         fprintf(trace, "submit seq=%" PRIu64 " bytes=%" PRId64 " now=%" PRId64 " deadline=%" PRId64 "%s kind=%d\n",
                 e->seq, bytes, now, e->deadline, e->fault ? " fault=eio" : "",
                 kind);
@@ -553,6 +581,17 @@ void vms_aio_submit(void *acb, int64_t offset, int64_t bytes, int kind,
     arm_locked();
     submitting = false;
     qemu_mutex_unlock(&lock);
+#ifdef CONFIG_VMS_TEST_HOOKS
+    /* Negative test only: VMS_AIO_SHUTDOWN_SEQ=<n> runs shutdown_bh at seq n. */
+    {
+        const char *v = getenv("VMS_AIO_SHUTDOWN_SEQ");
+        uint64_t n;
+
+        if (v && !qemu_strtou64(v, NULL, 10, &n) && n == e->seq) {
+            aio_bh_schedule_oneshot(qemu_get_aio_context(), shutdown_bh, NULL);
+        }
+    }
+#endif
 }
 
 #ifdef CONFIG_VMS_TEST_HOOKS
@@ -688,7 +727,7 @@ void vms_aio_cancel_async(BlockAIOCB *acb)
         g_hash_table_remove(table, acb);
         total = fault_total;
         qemu_mutex_unlock(&lock);
-        if (trace) {
+        if (trace_on()) {
             fprintf(trace, "cancel seq=%" PRIu64 " host=1 faults=%" PRIu64 "\n",
                     e->seq, total);
             fflush(trace);
@@ -914,7 +953,7 @@ static bool queue_save(QEMUFile *f, void *pv, size_t size,
         return false;
     }
     qemu_mutex_unlock(&lock);
-    if (trace) {
+    if (trace_on()) {
         fprintf(trace, "save now=%" PRId64 " next_seq=%" PRIu64 " kept=%u%s\n",
                 qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), next_seq, n,
                 skip ? " skipped" : "");
@@ -1022,7 +1061,7 @@ fail:
     }
     arm_locked();
     qemu_mutex_unlock(&lock);
-    if (trace) {
+    if (trace_on()) {
         fprintf(trace, "load next_seq=%" PRIu64 " kept=%u\n", next_seq, n);
         fflush(trace);
     }
@@ -1052,18 +1091,18 @@ static const VMStateDescription vmstate_aio = {
 static void shutdown_notify(Notifier *n, void *data)
 {
     exiting = shutdown_action == SHUTDOWN_ACTION_POWEROFF;
+    shut = true;
 }
 
 static Notifier shutdown_notifier = { .notify = shutdown_notify };
 
 /*
  * Marks stop and start in the trace, so a check can find work while stopped.
- * The stop at shutdown comes when the main loop takes the request, a host
- * time: an idle guest can warp the clock before it. That stop is not traced.
+ * The stop at shutdown is after the trace end (see trace_on).
  */
 static void state_change(void *opaque, bool running, RunState state)
 {
-    if (state == RUN_STATE_SHUTDOWN) {
+    if (!trace_on()) {
         return;
     }
     fprintf(trace, "%s now=%" PRId64 "\n", running ? "resume" : "pause",

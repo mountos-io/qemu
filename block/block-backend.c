@@ -1605,6 +1605,7 @@ static void blk_aio_complete_bh(void *opaque)
 
 static void coroutine_fn blk_aio_read_entry(void *opaque);
 static void coroutine_fn blk_aio_write_entry(void *opaque);
+static void coroutine_fn blk_aio_flush_entry(void *opaque);
 
 static BlockAIOCB *blk_aio_prwv(BlockBackend *blk, int64_t offset,
                                 int64_t bytes,
@@ -1627,7 +1628,9 @@ static BlockAIOCB *blk_aio_prwv(BlockBackend *blk, int64_t offset,
     acb->bytes = bytes;
     acb->has_returned = false;
     vms_aio_submit(acb, offset, bytes, co_entry == blk_aio_read_entry ? VMS_AIO_READ :
-                   co_entry == blk_aio_write_entry ? VMS_AIO_WRITE : VMS_AIO_OTHER, blk, cb, opaque);
+                   co_entry == blk_aio_write_entry ? VMS_AIO_WRITE :
+                   co_entry == blk_aio_flush_entry ? VMS_AIO_FLUSH : VMS_AIO_OTHER,
+                   (flags & BDRV_REQ_FUA) || !blk->enable_write_cache, blk, cb, opaque);
 
     co = qemu_coroutine_create(co_entry, acb);
     aio_co_enter(qemu_get_current_aio_context(), co);
@@ -1660,8 +1663,8 @@ static void coroutine_fn blk_aio_write_entry(void *opaque)
     QEMUIOVector *qiov = rwco->iobuf;
 
     assert(!qiov || qiov->size == acb->bytes);
-    rwco->ret = blk_co_do_pwritev_part(rwco->blk, rwco->offset, acb->bytes,
-                                       qiov, 0, rwco->flags);
+    rwco->ret = vms_aio_write(acb, rwco->blk, rwco->offset, acb->bytes,
+                              qiov, rwco->flags);
     blk_aio_complete(acb);
 }
 

@@ -71,6 +71,12 @@
  */
 #define VMS_NET_EXIT_STALL 124
 
+/*
+ * Exit status of a VM that got a host shutdown request (for example SIGTERM)
+ * while it waited for the controller. It is even for the same reason.
+ */
+#define VMS_NET_EXIT_SIGNAL 120
+
 /* Returns true when hub_id is the hub that links to the controller. */
 bool vms_net_owns(int hub_id);
 

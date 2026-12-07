@@ -6,6 +6,7 @@
 
 #include "qemu/osdep.h"
 #include "qemu/units.h"
+#include "qemu/host-utils.h"
 #include "qemu/bswap.h"
 #include "qemu/timer.h"
 #include "qemu/main-loop.h"
@@ -44,6 +45,9 @@ typedef struct VmsAioModel {
     uint64_t jitter_ns;
     uint64_t eio_read_ppm;
     uint64_t eio_write_ppm;
+    uint64_t eio_flush_ppm;
+    uint64_t atomic_bytes;
+    uint64_t undo_max_mib;
 } VmsAioModel;
 
 /*
@@ -64,7 +68,16 @@ typedef struct Entry {
     int64_t offset;
     int64_t bytes;
     int kind;
+    /* A write that is durable at its completion. */
+    bool fua;
     bool fault;
+    /* The error policy ignores ret: the guest sees success. */
+    bool ignored;
+    /* Fate of a failed write (FATE_*) and its draw. */
+    int fate;
+    uint64_t draw;
+    /* A flush: the writes released up to this count are covered. */
+    uint64_t upto;
     /* The fault is in fault_total: submitted before the shutdown request. */
     bool counted;
     /* The bytes at offset before this write, for a crash cut; or NULL. */
@@ -91,13 +104,44 @@ typedef struct Entry {
 #define MAX_LATENCY_NS (1000 * NANOSECONDS_PER_SECOND)
 #define MAX_REQUEST_KIB (BDRV_REQUEST_MAX_BYTES >> 10)
 #define PPM 1000000
+/* Bound of undo-max-mib: 64 GiB of undo bytes. */
+#define MAX_UNDO_MIB 65536
 /* Salt of the fault draw; the jitter draw does not use it. */
 #define FAULT_SALT 0x6661756c74656971ULL
-/* Bound of the undo bytes of all kept writes. */
-#define UNDO_MAX (64 * MiB)
-/* Crash file: magic, then version u32, count u32, then per write seq u64, offset u64, bytes u64 and the undo bytes. Little endian. */
+/* Salt of the fate draw of a failed write. */
+#define FATE_SALT 0x6661746577726974ULL
+/* Fate of a failed write. */
+#define FATE_KEPT 0
+#define FATE_LOST 1
+#define FATE_TORN 2
+/*
+ * Crash file: magic, then version u32, count u32, then per write seq u64,
+ * offset u64, bytes u64, flags u32 (CRASH_ACKED, CRASH_DURABLE) and the undo
+ * bytes. Little endian.
+ */
 #define CRASH_MAGIC "VMSCRASH"
-#define CRASH_VERSION 1
+#define CRASH_VERSION 2
+/* The guest saw the write complete; no flush covers it. */
+#define CRASH_ACKED 1
+/*
+ * A write with FUA: kept at a crash. It is in the file so that the undo of an
+ * older write does not go under it.
+ */
+#define CRASH_DURABLE 2
+
+/*
+ * A released write that no flush covers yet, with its undo bytes. "rel" is
+ * its place in the release order of the writes.
+ */
+typedef struct Dirty {
+    BlockBackend *blk;
+    uint64_t seq;
+    uint64_t rel;
+    int64_t offset;
+    int64_t bytes;
+    bool durable;
+    uint8_t *undo;
+} Dirty;
 
 /* Set once at object completion, before the guest starts; never cleared. */
 static VmsAioModel *model;
@@ -117,7 +161,13 @@ static BlockBackend *device_drain;
 static bool strict;
 /* crash-file: the path of the crash file; NULL when no undo is kept. */
 static char *crash_file;
+/* Undo bytes of the kept writes and of the dirty writes. */
 static uint64_t undo_total;
+static uint64_t dirty_total;
+/* Released writes with undo bytes that no flush covers, in release order. */
+static GList *dirty;
+/* Count of released writes with undo bytes: the "rel" of the last one. */
+static uint64_t released;
 /*
  * Requests with a fault since the start, counted at submit. A request that
  * the guest submits after its shutdown request is not counted: its time is
@@ -165,10 +215,59 @@ static void fire(void *opaque);
 static bool fault_draw(uint64_t seq, int kind)
 {
     uint64_t ppm = kind == VMS_AIO_READ ? model->eio_read_ppm :
-                   kind == VMS_AIO_WRITE ? model->eio_write_ppm : 0;
+                   kind == VMS_AIO_WRITE ? model->eio_write_ppm :
+                   kind == VMS_AIO_FLUSH ? model->eio_flush_ppm : 0;
 
     return ppm &&
            mix(mix(model->seed + FAULT_SALT + kind) ^ mix(seq)) % PPM < ppm;
+}
+
+/*
+ * Units of a write at offset of bytes bytes: the atomic units of the disk it
+ * touches. Unit j is the j-th of them from the lowest.
+ */
+static int64_t units_of(int64_t offset, int64_t bytes)
+{
+    int64_t u = model->atomic_bytes;
+
+    return bytes <= 0 ? 0 : (offset + bytes - 1) / u - offset / u + 1;
+}
+
+/*
+ * True when unit j of n keeps the new bytes in a torn write of draw t: bit 0
+ * of mix(t + j). When the bits keep all units, the last one is lost; when
+ * they keep none, the first one is kept. The crash model of the controller
+ * (orrery src/diskcrash.zig) uses the same rule.
+ */
+static bool torn_keeps(uint64_t t, int64_t j, int64_t n)
+{
+    bool all = true, none = true;
+
+    for (int64_t i = 0; i < n && (all || none); i++) {
+        bool k = mix(t + i) & 1;
+
+        all = all && k;
+        none = none && !k;
+    }
+    if (all) {
+        return j != n - 1;
+    }
+    if (none) {
+        return j == 0;
+    }
+    return mix(t + j) & 1;
+}
+
+static const char *const fate_names[] = { "kept", "lost", "torn" };
+
+/* Fate of the failed write seq: draw % 3, torn only with two units or more. */
+static int fate_draw(uint64_t seq, int64_t units, uint64_t *draw)
+{
+    int f;
+
+    *draw = mix(mix(model->seed + FATE_SALT) ^ mix(seq));
+    f = *draw % 3;
+    return f == FATE_TORN && units < 2 ? FATE_KEPT : f;
 }
 
 /*
@@ -235,10 +334,71 @@ static void entry_free(Entry *e)
     g_free(e);
 }
 
+static void dirty_free(Dirty *d)
+{
+    undo_total -= d->bytes;
+    dirty_total -= d->bytes;
+    g_free(d->undo);
+    g_free(d);
+}
+
+/*
+ * Caller holds the lock. A released write with undo bytes stays volatile
+ * until a flush covers it; the entry gives its undo bytes to the dirty list.
+ */
+static void dirty_add_locked(Entry *e)
+{
+    Dirty *d = g_new0(Dirty, 1);
+
+    d->blk = e->blk;
+    d->seq = e->seq;
+    d->rel = ++released;
+    d->offset = e->offset;
+    d->bytes = e->bytes;
+    d->durable = e->fua;
+    d->undo = e->undo;
+    e->undo = NULL;
+    dirty_total += d->bytes;
+    dirty = g_list_append(dirty, d);
+}
+
+/*
+ * Caller holds the lock. A flush of blk that completed without error makes
+ * durable each write of blk released before the flush was submitted.
+ */
+static void dirty_flush_locked(BlockBackend *blk, uint64_t upto)
+{
+    GList *l = dirty;
+
+    while (l) {
+        GList *next = l->next;
+        Dirty *d = l->data;
+
+        if (d->blk == blk && d->rel <= upto) {
+            dirty = g_list_delete_link(dirty, l);
+            dirty_free(d);
+        }
+        l = next;
+    }
+}
+
+/* Model state after the release of e: a write turns dirty, a flush covers. */
+static void released_one(Entry *e)
+{
+    qemu_mutex_lock(&lock);
+    if (e->undo && e->kind == VMS_AIO_WRITE) {
+        dirty_add_locked(e);
+    } else if (e->kind == VMS_AIO_FLUSH && e->ret == 0) {
+        dirty_flush_locked(e->blk, e->upto);
+    }
+    qemu_mutex_unlock(&lock);
+}
+
 /* The guest-visible part of a virtio-blk completion, for a restored entry. */
 static void complete_restored(Entry *e)
 {
-    uint8_t status = e->ret ? VIRTIO_BLK_S_IOERR : VIRTIO_BLK_S_OK;
+    uint8_t status = e->ret && !e->ignored ? VIRTIO_BLK_S_IOERR
+                                           : VIRTIO_BLK_S_OK;
     VirtQueueElement elem = { .index = e->head, .ndescs = 1 };
 
     dma_memory_write(e->vdev->dma_as, e->status_addr, &status, 1,
@@ -273,6 +433,11 @@ static void finish(Entry *e, const char *why)
                     blk_name(e->blk), e->deadline);
         }
         fputc('\n', trace);
+        /* At the release, not at the host completion: a virtual time. */
+        if (e->ret < 0 && !e->fault) {
+            fprintf(trace, "host-error seq=%" PRIu64 " kind=%d ret=%d\n",
+                    e->seq, e->kind, e->ret);
+        }
         fflush(trace);
     }
     if (e->acb) {
@@ -281,6 +446,7 @@ static void finish(Entry *e, const char *why)
     } else {
         complete_restored(e);
     }
+    released_one(e);
     entry_free(e);
 }
 
@@ -372,9 +538,13 @@ static void strict_exit(BlockBackend *blk, const char *what, const char *why)
 {
     DeviceState *dev = blk_get_attached_dev(blk);
 
-    error_report("vms: strict vms-aio-model: %s on blk=%s dev=%s: %s", what,
-                 blk_name(blk), dev ? object_get_typename(OBJECT(dev)) : "none",
-                 why);
+    /*
+     * Not error_report: in an HMP command it writes to the monitor, and the
+     * exit drops that output.
+     */
+    fprintf(stderr, "%s: vms: strict vms-aio-model: %s on blk=%s dev=%s: %s\n",
+            g_get_prgname(), what, blk_name(blk),
+            dev ? object_get_typename(OBJECT(dev)) : "none", why);
     exit(VMS_AIO_EXIT_STRICT);
 }
 
@@ -412,8 +582,8 @@ static void nest_bh(void *opaque)
 {
     Nest *n = opaque;
 
-    vms_aio_submit(n, n->offset, n->bytes, VMS_AIO_WRITE, n->blk, nest_cb,
-                   NULL);
+    vms_aio_submit(n, n->offset, n->bytes, VMS_AIO_WRITE, false, n->blk,
+                   nest_cb, NULL);
 }
 
 /*
@@ -432,8 +602,8 @@ static void shutdown_bh(void *opaque)
 #endif
 
 void vms_aio_submit(void *acb, int64_t offset, int64_t bytes, int kind,
-                    BlockBackend *blk, void (*cb)(void *opaque, int ret),
-                    void *opaque)
+                    bool fua, BlockBackend *blk,
+                    void (*cb)(void *opaque, int ret), void *opaque)
 {
     Entry *e, *x;
     DeviceState *dev;
@@ -484,6 +654,7 @@ void vms_aio_submit(void *acb, int64_t offset, int64_t bytes, int kind,
     e->offset = offset;
     e->bytes = bytes;
     e->kind = kind;
+    e->fua = fua && kind == VMS_AIO_WRITE;
     e->vcpu = current_cpu != NULL;
     e->blk = blk;
     e->cb = cb;
@@ -494,6 +665,10 @@ void vms_aio_submit(void *acb, int64_t offset, int64_t bytes, int kind,
     qemu_mutex_lock(&lock);
     e->seq = next_seq++;
     e->fault = fault_draw(e->seq, kind);
+    if (e->fault && kind == VMS_AIO_WRITE) {
+        e->fate = fate_draw(e->seq, units_of(offset, bytes), &e->draw);
+    }
+    e->upto = released;
     e->counted = !qemu_shutdown_requested_get();
 #ifdef CONFIG_VMS_TEST_HOOKS
     /* Negative test only: VMS_AIO_UNCOUNTED acts as a set shutdown request. */
@@ -551,9 +726,16 @@ void vms_aio_submit(void *acb, int64_t offset, int64_t bytes, int kind,
         qemu_mutex_lock(&lock);
     }
     if (crash_file && kind == VMS_AIO_WRITE && bytes > 0) {
-        if (bytes > UNDO_MAX - undo_total) {
+        if (bytes > model->undo_max_mib * MiB - undo_total) {
+            g_autofree char *limit = g_strdup_printf(
+                "%" PRId64 " bytes over the undo-max-mib=%" PRIu64 " limit "
+                "(kept writes hold %" PRIu64 ", unflushed writes %" PRIu64
+                "); the guest must flush more often between cuts, or raise "
+                "undo-max-mib", bytes, model->undo_max_mib,
+                undo_total - dirty_total, dirty_total);
+
             qemu_mutex_unlock(&lock);
-            strict_exit(blk, "undo of kept writes", "above 64 MiB");
+            strict_exit(blk, "undo of kept and unflushed writes", limit);
         }
         undo_total += bytes;
         qemu_mutex_unlock(&lock);
@@ -571,8 +753,11 @@ void vms_aio_submit(void *acb, int64_t offset, int64_t bytes, int kind,
     }
 #endif
     if (trace_on()) {
-        fprintf(trace, "submit seq=%" PRIu64 " bytes=%" PRId64 " now=%" PRId64 " deadline=%" PRId64 "%s kind=%d\n",
+        fprintf(trace, "submit seq=%" PRIu64 " bytes=%" PRId64 " now=%" PRId64
+                " deadline=%" PRId64 "%s%s%s kind=%d\n",
                 e->seq, bytes, now, e->deadline, e->fault ? " fault=eio" : "",
+                e->fault && kind == VMS_AIO_WRITE ? " fate=" : "",
+                e->fault && kind == VMS_AIO_WRITE ? fate_names[e->fate] : "",
                 kind);
         fflush(trace);
     }
@@ -625,6 +810,11 @@ bool vms_aio_hold(void *acb, int ret)
         return false;
     }
     e->ret = e->fault ? -EIO : ret;
+    /* The model did not draw this error: a run with it does not replay. */
+    if (ret < 0 && !e->fault && strict) {
+        qemu_mutex_unlock(&lock);
+        strict_exit(e->blk, "host I/O error", strerror(-ret));
+    }
     qemu_mutex_unlock(&lock);
 #ifdef CONFIG_VMS_TEST_HOOKS
     /*
@@ -646,6 +836,45 @@ bool vms_aio_hold(void *acb, int ret)
     qatomic_store_release(&e->ready, true);
     aio_wait_kick();
     return true;
+}
+
+int coroutine_fn vms_aio_write(void *acb, BlockBackend *blk, int64_t offset,
+                               int64_t bytes, QEMUIOVector *qiov,
+                               BdrvRequestFlags flags)
+{
+    Entry *e = NULL;
+    int fate = FATE_KEPT;
+    uint64_t draw = 0;
+    int64_t u, n, j, pos, end;
+    int ret = 0, r;
+
+    if (model) {
+        qemu_mutex_lock(&lock);
+        e = g_hash_table_lookup(table, acb);
+        if (e && e->fault && e->kind == VMS_AIO_WRITE) {
+            fate = e->fate;
+            draw = e->draw;
+        }
+        qemu_mutex_unlock(&lock);
+    }
+    if (fate == FATE_KEPT) {
+        return blk_co_pwritev_part(blk, offset, bytes, qiov, 0, flags);
+    }
+    if (fate == FATE_LOST) {
+        return 0;
+    }
+    /* Torn: write each run of units that keeps the new bytes. */
+    u = model->atomic_bytes;
+    n = units_of(offset, bytes);
+    for (j = 0, pos = 0; j < n; j++, pos = end) {
+        end = MIN(bytes, (offset / u + j + 1) * u - offset);
+        if (torn_keeps(draw, j, n)) {
+            r = blk_co_pwritev_part(blk, offset + pos, end - pos, qiov,
+                                    qiov ? pos : 0, flags);
+            ret = ret ? ret : r;
+        }
+    }
+    return ret;
 }
 
 /*
@@ -777,15 +1006,32 @@ unsigned vms_aio_pending(void)
     return n;
 }
 
+/* The device path of a backend, for a saved record. */
+static char *blk_path(BlockBackend *blk)
+{
+    DeviceState *dev = blk_get_attached_dev(blk);
+
+    return dev ? object_get_canonical_path(OBJECT(dev)) : g_strdup("");
+}
+
+static void put_str(QEMUFile *f, const char *p)
+{
+    qemu_put_be32(f, strlen(p));
+    qemu_put_buffer(f, (const uint8_t *)p, strlen(p));
+}
+
 /*
  * Snapshot record of the queue: the model settings seed, base-ns, per-kib-ns,
- * jitter-ns, eio-read-ppm and eio-write-ppm as u64 each, next_seq u64,
- * fault_total u64, count u32, then per entry in queue order: seq u64,
- * deadline u64, ret u32, device path (u32 length and bytes), queue index u32,
- * head u32, in_len u32, status address u64, offset u64, bytes u64, kind u32,
- * fault u8 (1 only for a fault in fault_total), undo length u64 (0 or bytes)
- * and the undo bytes. A load counts each restored fault: the saved
- * fault_total holds it.
+ * jitter-ns, eio-read-ppm, eio-write-ppm, eio-flush-ppm, atomic-bytes and
+ * undo-max-mib as u64 each, next_seq u64, fault_total u64, released u64,
+ * count u32, then per entry in queue order: seq u64, deadline u64, host ret
+ * u32, device path (u32 length and bytes), queue index u32, head u32, in_len
+ * u32, status address u64, offset u64, bytes u64, kind u32, fua u8, upto u64,
+ * fault u8 (1 only for a fault in fault_total), ignored u8 (the error
+ * policy ignores ret, so the guest sees success), undo length u64 (0 or bytes)
+ * and the undo bytes. Then the unflushed writes: count u32, per write device
+ * path, seq u64, rel u64, offset u64, bytes u64, durable u8 and the undo
+ * bytes. A load counts each restored fault: the saved fault_total holds it.
  * Only virtio-blk requests without merging (request-merging=off) on a split
  * ring are supported. Save fails for any other request, for a request that
  * no vCPU submitted (HMP qemu-io), or for a request the host has not
@@ -802,7 +1048,7 @@ static bool save_entry(QEMUFile *f, Entry *e, Error **errp)
     VirtQueue *vq = e->vq;
     uint32_t head = e->head, in_len = e->in_len;
     uint64_t status_addr = e->status_addr;
-    int ret = e->ret;
+    bool ignored = e->ignored;
     g_autofree char *path = NULL;
 
     if (!qatomic_load_acquire(&e->ready)) {
@@ -828,20 +1074,18 @@ static bool save_entry(QEMUFile *f, Entry *e, Error **errp)
             return false;
         }
         vdev = VIRTIO_DEVICE(dev);
-        if (ret) {
+        if (e->ret) {
             uint32_t type = virtio_ldl_p(vdev, &req->out.type) &
                             ~VIRTIO_BLK_T_BARRIER;
             BlockErrorAction action =
-                blk_get_error_action(e->blk, type == VIRTIO_BLK_T_IN, -ret);
+                blk_get_error_action(e->blk, type == VIRTIO_BLK_T_IN, -e->ret);
 
             if (action == BLOCK_ERROR_ACTION_STOP) {
                 error_setg(errp, "vms: request seq=%" PRIu64 " failed with "
                            "error policy stop; save is not supported", e->seq);
                 return false;
             }
-            if (action == BLOCK_ERROR_ACTION_IGNORE) {
-                ret = 0;
-            }
+            ignored = action == BLOCK_ERROR_ACTION_IGNORE;
         }
         /* The status byte is the last byte of the device-writable buffers. */
         for (unsigned i = 0; i + 1 < elem->in_num; i++) {
@@ -861,9 +1105,8 @@ static bool save_entry(QEMUFile *f, Entry *e, Error **errp)
     path = object_get_canonical_path(OBJECT(vdev));
     qemu_put_be64(f, e->seq);
     qemu_put_be64(f, e->deadline);
-    qemu_put_be32(f, ret);
-    qemu_put_be32(f, strlen(path));
-    qemu_put_buffer(f, (uint8_t *)path, strlen(path));
+    qemu_put_be32(f, e->ret);
+    put_str(f, path);
     qemu_put_be32(f, virtio_get_queue_index(vq));
     qemu_put_be32(f, head);
     qemu_put_be32(f, in_len);
@@ -871,8 +1114,11 @@ static bool save_entry(QEMUFile *f, Entry *e, Error **errp)
     qemu_put_be64(f, e->offset);
     qemu_put_be64(f, e->bytes);
     qemu_put_be32(f, e->kind);
+    qemu_put_byte(f, e->fua);
+    qemu_put_be64(f, e->upto);
     /* ret holds the fault; the byte only keeps the count consistent. */
     qemu_put_byte(f, e->fault && e->counted);
+    qemu_put_byte(f, ignored);
     qemu_put_be64(f, e->undo ? e->bytes : 0);
     if (e->undo) {
         qemu_put_buffer(f, e->undo, e->bytes);
@@ -880,15 +1126,33 @@ static bool save_entry(QEMUFile *f, Entry *e, Error **errp)
     return true;
 }
 
-/*
- * Writes the kept writes with their undo bytes to the crash file, so a crash
- * restore can lose or tear them on a copy of the disk.
- */
-static bool crash_write(Error **errp)
+/* Caller holds the lock. Appends one crash file record. */
+static void crash_put(GByteArray *b, uint64_t seq, int64_t offset,
+                      int64_t bytes, uint32_t flags, const uint8_t *undo)
 {
-    g_autoptr(GByteArray) b = g_byte_array_new();
-    uint32_t n = 0;
     uint8_t w[8];
+
+    stq_le_p(w, seq);
+    g_byte_array_append(b, w, 8);
+    stq_le_p(w, offset);
+    g_byte_array_append(b, w, 8);
+    stq_le_p(w, bytes);
+    g_byte_array_append(b, w, 8);
+    stl_le_p(w, flags);
+    g_byte_array_append(b, w, 4);
+    g_byte_array_append(b, undo, bytes);
+}
+
+/*
+ * Caller holds the lock. The crash file bytes: the kept writes and the
+ * unflushed writes with their undo bytes, so a crash restore can lose or
+ * tear them on a copy of the disk.
+ */
+static GByteArray *crash_bytes(void)
+{
+    GByteArray *b = g_byte_array_new();
+    uint32_t n = 0;
+    uint8_t w[4];
 
     g_byte_array_append(b, (const uint8_t *)CRASH_MAGIC, 8);
     stl_le_p(w, CRASH_VERSION);
@@ -897,24 +1161,20 @@ static bool crash_write(Error **errp)
     for (GList *l = queue; l; l = l->next) {
         Entry *e = l->data;
 
-        if (!e->undo) {
-            continue;
+        if (e->undo) {
+            crash_put(b, e->seq, e->offset, e->bytes, 0, e->undo);
+            n++;
         }
+    }
+    for (GList *l = dirty; l; l = l->next) {
+        Dirty *d = l->data;
+
+        crash_put(b, d->seq, d->offset, d->bytes,
+                  CRASH_ACKED | (d->durable ? CRASH_DURABLE : 0), d->undo);
         n++;
-        stq_le_p(w, e->seq);
-        g_byte_array_append(b, w, 8);
-        stq_le_p(w, e->offset);
-        g_byte_array_append(b, w, 8);
-        stq_le_p(w, e->bytes);
-        g_byte_array_append(b, w, 8);
-        g_byte_array_append(b, e->undo, e->bytes);
     }
     stl_le_p(b->data + 12, n);
-    if (!g_file_set_contents(crash_file, (const char *)b->data, b->len, NULL)) {
-        error_setg(errp, "vms: write crash file '%s'", crash_file);
-        return false;
-    }
-    return true;
+    return b;
 }
 
 static bool queue_save(QEMUFile *f, void *pv, size_t size,
@@ -927,6 +1187,7 @@ static bool queue_save(QEMUFile *f, void *pv, size_t size,
 #else
     bool skip = false;
 #endif
+    g_autoptr(GByteArray) crash = NULL;
     unsigned n = 0;
 
     qemu_mutex_lock(&lock);
@@ -939,8 +1200,12 @@ static bool queue_save(QEMUFile *f, void *pv, size_t size,
     qemu_put_be64(f, model->jitter_ns);
     qemu_put_be64(f, model->eio_read_ppm);
     qemu_put_be64(f, model->eio_write_ppm);
+    qemu_put_be64(f, model->eio_flush_ppm);
+    qemu_put_be64(f, model->atomic_bytes);
+    qemu_put_be64(f, model->undo_max_mib);
     qemu_put_be64(f, next_seq);
     qemu_put_be64(f, fault_total);
+    qemu_put_be64(f, released);
     qemu_put_be32(f, n);
     for (GList *l = queue; l && n; l = l->next) {
         if (!save_entry(f, l->data, errp)) {
@@ -948,11 +1213,39 @@ static bool queue_save(QEMUFile *f, void *pv, size_t size,
             return false;
         }
     }
-    if (crash_file && !crash_write(errp)) {
-        qemu_mutex_unlock(&lock);
-        return false;
+    qemu_put_be32(f, g_list_length(dirty));
+    for (GList *l = dirty; l; l = l->next) {
+        Dirty *d = l->data;
+        g_autofree char *path = blk_path(d->blk);
+
+        put_str(f, path);
+        qemu_put_be64(f, d->seq);
+        qemu_put_be64(f, d->rel);
+        qemu_put_be64(f, d->offset);
+        qemu_put_be64(f, d->bytes);
+        qemu_put_byte(f, d->durable);
+        qemu_put_buffer(f, d->undo, d->bytes);
+    }
+    if (crash_file) {
+        crash = crash_bytes();
     }
     qemu_mutex_unlock(&lock);
+    /* The file write can be slow: it runs without the lock. */
+#ifdef CONFIG_VMS_TEST_HOOKS
+    /* Negative test only: VMS_AIO_CRASH_LOCK_CHECK fails a write under lock. */
+    if (crash && getenv("VMS_AIO_CRASH_LOCK_CHECK")) {
+        if (qemu_mutex_trylock(&lock)) {
+            error_setg(errp, "vms: crash file write with the model lock held");
+            return false;
+        }
+        qemu_mutex_unlock(&lock);
+    }
+#endif
+    if (crash && !g_file_set_contents(crash_file, (const char *)crash->data,
+                                      crash->len, NULL)) {
+        error_setg(errp, "vms: write crash file '%s'", crash_file);
+        return false;
+    }
     if (trace_on()) {
         fprintf(trace, "save now=%" PRId64 " next_seq=%" PRIu64 " kept=%u%s\n",
                 qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), next_seq, n,
@@ -962,16 +1255,77 @@ static bool queue_save(QEMUFile *f, void *pv, size_t size,
     return true;
 }
 
+/* Reads a device path of at most 4096 bytes; NULL on a longer one. */
+static char *get_path(QEMUFile *f, Error **errp)
+{
+    uint32_t len = qemu_get_be32(f);
+    char *path;
+
+    if (len > 4096) {
+        error_setg(errp, "vms: device path of %u bytes in snapshot", len);
+        return NULL;
+    }
+    path = g_malloc0(len + 1);
+    qemu_get_buffer(f, (uint8_t *)path, len);
+    return path;
+}
+
+/* Caller holds the lock. Loads the unflushed writes of a snapshot. */
+static bool dirty_load_locked(QEMUFile *f, Error **errp)
+{
+    uint32_t n = qemu_get_be32(f);
+
+    for (uint32_t i = 0; i < n; i++) {
+        g_autofree char *path = get_path(f, errp);
+        Dirty *d;
+        Object *obj;
+        uint64_t seq, rel, offset, bytes;
+        bool durable;
+
+        if (!path) {
+            return false;
+        }
+        seq = qemu_get_be64(f);
+        rel = qemu_get_be64(f);
+        offset = qemu_get_be64(f);
+        bytes = qemu_get_be64(f);
+        durable = qemu_get_byte(f);
+        obj = object_resolve_path_type(path, TYPE_VIRTIO_BLK, NULL);
+        if (!obj || offset > INT64_MAX || !bytes ||
+            bytes > BDRV_REQUEST_MAX_BYTES || rel > released ||
+            bytes > model->undo_max_mib * MiB - undo_total) {
+            error_setg(errp, "vms: unflushed write seq=%" PRIu64 " at %" PRIu64
+                       " of %" PRIu64 " bytes on '%s' in snapshot", seq,
+                       offset, bytes, path);
+            return false;
+        }
+        d = g_new0(Dirty, 1);
+        d->blk = VIRTIO_BLK(obj)->blk;
+        d->seq = seq;
+        d->rel = rel;
+        d->offset = offset;
+        d->bytes = bytes;
+        d->durable = durable;
+        d->undo = g_malloc(bytes);
+        qemu_get_buffer(f, d->undo, bytes);
+        undo_total += bytes;
+        dirty_total += bytes;
+        dirty = g_list_append(dirty, d);
+    }
+    return true;
+}
+
 static bool queue_load(QEMUFile *f, void *pv, size_t size,
                        const VMStateField *field, Error **errp)
 {
     static const char *const names[] = {
         "seed", "base-ns", "per-kib-ns", "jitter-ns", "eio-read-ppm",
-        "eio-write-ppm"
+        "eio-write-ppm", "eio-flush-ppm", "atomic-bytes", "undo-max-mib"
     };
     const uint64_t here[] = {
         model->seed, model->base_ns, model->per_kib_ns, model->jitter_ns,
-        model->eio_read_ppm, model->eio_write_ppm
+        model->eio_read_ppm, model->eio_write_ppm, model->eio_flush_ppm,
+        model->atomic_bytes, model->undo_max_mib
     };
     unsigned n;
 
@@ -991,10 +1345,11 @@ static bool queue_load(QEMUFile *f, void *pv, size_t size,
     qemu_mutex_lock(&lock);
     next_seq = qemu_get_be64(f);
     fault_total = qemu_get_be64(f);
+    released = qemu_get_be64(f);
     n = qemu_get_be32(f);
     for (unsigned i = 0; i < n; i++) {
         Entry *e = g_new0(Entry, 1);
-        uint32_t len, qidx;
+        uint32_t qidx;
         uint64_t deadline, offset, bytes, undo;
         g_autofree char *path = NULL;
         Object *obj;
@@ -1007,13 +1362,10 @@ static bool queue_load(QEMUFile *f, void *pv, size_t size,
             goto fail;
         }
         e->deadline = deadline;
-        len = qemu_get_be32(f);
-        if (len > 4096) {
-            error_setg(errp, "vms: device path of %u bytes in snapshot", len);
+        path = get_path(f, errp);
+        if (!path) {
             goto fail;
         }
-        path = g_malloc0(len + 1);
-        qemu_get_buffer(f, (uint8_t *)path, len);
         qidx = qemu_get_be32(f);
         e->head = qemu_get_be32(f);
         e->in_len = qemu_get_be32(f);
@@ -1021,11 +1373,15 @@ static bool queue_load(QEMUFile *f, void *pv, size_t size,
         offset = qemu_get_be64(f);
         bytes = qemu_get_be64(f);
         e->kind = qemu_get_be32(f);
+        e->fua = qemu_get_byte(f);
+        e->upto = qemu_get_be64(f);
         e->fault = qemu_get_byte(f);
+        e->ignored = qemu_get_byte(f);
         e->counted = true;
         undo = qemu_get_be64(f);
         if (offset > INT64_MAX || bytes > BDRV_REQUEST_MAX_BYTES ||
-            (undo && undo != bytes) || undo > UNDO_MAX - undo_total) {
+            (undo && undo != bytes) || e->upto > released ||
+            undo > model->undo_max_mib * MiB - undo_total) {
             error_setg(errp, "vms: request seq=%" PRIu64 " at %" PRIu64
                        " of %" PRIu64 " bytes, undo %" PRIu64 " in snapshot",
                        e->seq, offset, bytes, undo);
@@ -1059,6 +1415,10 @@ fail:
         qemu_mutex_unlock(&lock);
         return false;
     }
+    if (!dirty_load_locked(f, errp)) {
+        qemu_mutex_unlock(&lock);
+        return false;
+    }
     arm_locked();
     qemu_mutex_unlock(&lock);
     if (trace_on()) {
@@ -1076,8 +1436,8 @@ static const VMStateInfo queue_info = {
 
 static const VMStateDescription vmstate_aio = {
     .name = "vms-aio",
-    .version_id = 4,
-    .minimum_version_id = 4,
+    .version_id = 5,
+    .minimum_version_id = 5,
     .fields = (const VMStateField[]) {
         {
             .name = "queue",
@@ -1227,9 +1587,27 @@ static void model_complete(UserCreatable *uc, Error **errp)
                    (uint64_t)MAX_REQUEST_KIB);
         return;
     }
-    if (o->s.eio_read_ppm > PPM || o->s.eio_write_ppm > PPM) {
-        error_setg(errp, "vms: vms-aio-model eio-read-ppm and eio-write-ppm "
-                   "must be at most %d", PPM);
+    if (o->s.eio_read_ppm > PPM || o->s.eio_write_ppm > PPM ||
+        o->s.eio_flush_ppm > PPM) {
+        error_setg(errp, "vms: vms-aio-model eio-read-ppm, eio-write-ppm and "
+                   "eio-flush-ppm must be at most %d", PPM);
+        return;
+    }
+    if (!o->s.atomic_bytes) {
+        o->s.atomic_bytes = 512;
+    }
+    if (o->s.atomic_bytes < 512 || o->s.atomic_bytes > MiB ||
+        !is_power_of_2(o->s.atomic_bytes)) {
+        error_setg(errp, "vms: vms-aio-model atomic-bytes must be a power of "
+                   "two from 512 to %d", (int)MiB);
+        return;
+    }
+    if (!o->s.undo_max_mib) {
+        o->s.undo_max_mib = 64;
+    }
+    if (o->s.undo_max_mib > MAX_UNDO_MIB) {
+        error_setg(errp, "vms: vms-aio-model undo-max-mib must be at most %d",
+                   MAX_UNDO_MIB);
         return;
     }
     if (o->trace && *o->trace) {
@@ -1273,6 +1651,9 @@ static void model_class_init(ObjectClass *oc, const void *data)
         { "jitter-ns", offsetof(VmsAioModel, jitter_ns) },
         { "eio-read-ppm", offsetof(VmsAioModel, eio_read_ppm) },
         { "eio-write-ppm", offsetof(VmsAioModel, eio_write_ppm) },
+        { "eio-flush-ppm", offsetof(VmsAioModel, eio_flush_ppm) },
+        { "atomic-bytes", offsetof(VmsAioModel, atomic_bytes) },
+        { "undo-max-mib", offsetof(VmsAioModel, undo_max_mib) },
     };
 
     ucc->complete = model_complete;

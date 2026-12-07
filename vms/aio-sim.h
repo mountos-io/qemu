@@ -3,6 +3,7 @@
  *
  * With the object "-object vms-aio-model,id=<id>,seed=<n>,base-ns=<n>,
  * per-kib-ns=<n>,jitter-ns=<n>[,eio-read-ppm=<n>][,eio-write-ppm=<n>]
+ * [,eio-flush-ppm=<n>][,atomic-bytes=<n>][,undo-max-mib=<n>]
  * [,crash-file=<path>][,trace=<path>][,strict=on]" present, every request issued
  * through the block backend completes at a deadline on the virtual clock
  * instead of when the host finishes it. The deadline depends only on the model settings and the request
@@ -24,19 +25,39 @@
  * kept requests it overlaps, so at a cut each request over a kept write is
  * kept too.
  *
- * Faults: eio-read-ppm and eio-write-ppm (0 to 1000000) give the rate of
- * reads and writes that complete with -EIO. The draw uses the seed and the
- * request seq, with a salt that the jitter draw does not use, so the same
- * requests fail in every run. A failed write still reaches the image (the
- * data of a failed write is not known). A flush never fails. The trace marks
- * each failed request with "fault=eio" on its submit line, and the kind
- * (VMS_AIO_READ, VMS_AIO_WRITE or VMS_AIO_OTHER) at the end of that line.
+ * Faults: eio-read-ppm, eio-write-ppm and eio-flush-ppm (0 to 1000000) give
+ * the rate of reads, writes and flushes that complete with -EIO. The draw
+ * uses the seed, the kind and the request seq, with a salt that the jitter
+ * draw does not use, so the same requests fail in every run of the same
+ * request order. A fault belongs to the request index, not to an offset:
+ * one more or one fewer request before a point moves each later fault to
+ * another request.
+ * A failed write has a seeded fate: all its atomic units reach the image
+ * (kept), none (lost), or a subset with at least one of each (torn; a write
+ * of one unit is kept). A unit is atomic-bytes (default 512, a power of two
+ * from 512 to 1 MiB) of the disk, aligned to the disk start. The trace marks
+ * each failed request with "fault=eio" on its submit line, the fate of a
+ * failed write, and the kind (VMS_AIO_READ, VMS_AIO_WRITE, VMS_AIO_FLUSH or
+ * VMS_AIO_OTHER) at the end of that line.
+ *
+ * Host errors: a request that the host fails (a full host disk, a host EIO)
+ * was not drawn by the model, so the run does not replay. With strict=on it
+ * ends QEMU with status VMS_AIO_EXIT_STRICT; else the trace has a
+ * "host-error" line and the guest sees the error.
  *
  * Crash file: with crash-file set, each write reads the bytes it replaces
- * (the undo bytes) before it starts, and each save writes the kept writes
- * with their undo bytes to that path. A crash restore can then lose or tear
- * a kept write on a copy of the disk. The undo bytes of all kept writes are
- * at most 64 MiB; above that QEMU ends with status VMS_AIO_EXIT_STRICT.
+ * (the undo bytes) before it starts. The model is a disk with a volatile
+ * write cache: a write that the guest saw complete stays volatile (unflushed)
+ * until a flush that the guest submitted after that completion completes
+ * without error. A write with FUA (the guest turned the write cache off) is
+ * durable at its completion. Each save writes the kept writes and the
+ * unflushed writes, with their undo bytes, to that path. A crash restore can
+ * then lose or tear each of them on a copy of the disk. Overlapping writes
+ * complete in submit order, so a flush that covers a write also covers each
+ * older write under it, and the undo of an unflushed write never goes under
+ * a newer durable write. The undo bytes of all kept and unflushed writes are
+ * at most undo-max-mib (default 64) MiB; above that QEMU ends with status
+ * VMS_AIO_EXIT_STRICT and names the limit.
  *
  * Drain: after the backend is quiesced, a drain while the VM runs releases the
  * kept requests of that backend only, and waits for the host to finish them.
@@ -49,10 +70,11 @@
  * status VMS_AIO_EXIT_STRICT. The trace marks
  * each release before the deadline with "early=<reason>".
  *
- * Snapshot: section "vms-aio" holds the model settings (with the fault
- * rates), next_seq, the fault count and the kept
- * requests with their deadlines, so a restored VM completes them at the same
- * virtual times. A load under other model settings fails.
+ * Snapshot: section "vms-aio" (version 5) holds the model settings (with the
+ * fault rates), next_seq, the fault count, the kept requests with their
+ * deadlines and the unflushed writes, so a restored VM completes them at the
+ * same virtual times and a later cut keeps them. A load under other model
+ * settings fails.
  * In a build with vms-test-hooks, VMS_AIO_SAVE_SKIP set writes no kept
  * requests, VMS_AIO_HOLD_ANY keeps the requests of any device,
  * VMS_AIO_READY_DELAY_MS=<n> marks the host part of each write finished n ms
@@ -80,6 +102,7 @@
 #define VMS_AIO_SIM_H
 
 #include "qemu/aiocb.h"
+#include "block/block-common.h"
 
 /*
  * Exit status for a request that strict=on refuses. It is even, so the guest
@@ -91,14 +114,25 @@
 #define VMS_AIO_OTHER 0
 #define VMS_AIO_READ 1
 #define VMS_AIO_WRITE 2
+#define VMS_AIO_FLUSH 3
 
 /*
  * Registers a request before it starts. Call it from the issuing thread.
- * kind is VMS_AIO_READ, VMS_AIO_WRITE or VMS_AIO_OTHER (flush, discard, ioctl).
+ * kind is VMS_AIO_READ, VMS_AIO_WRITE, VMS_AIO_FLUSH or VMS_AIO_OTHER
+ * (discard, ioctl). fua: a write that is durable at its completion.
  */
 void vms_aio_submit(void *acb, int64_t offset, int64_t bytes, int kind,
-                    BlockBackend *blk, void (*cb)(void *opaque, int ret),
-                    void *opaque);
+                    bool fua, BlockBackend *blk,
+                    void (*cb)(void *opaque, int ret), void *opaque);
+
+/*
+ * Does the host part of the write acb: "bytes" bytes of qiov (or none, for a
+ * zero write) at offset of blk. A failed write of the model writes only the
+ * units that its fate keeps. Gives the first error.
+ */
+int coroutine_fn vms_aio_write(void *acb, BlockBackend *blk, int64_t offset,
+                               int64_t bytes, QEMUIOVector *qiov,
+                               BdrvRequestFlags flags);
 
 /*
  * Called when the host finishes a request with result ret. Returns true when

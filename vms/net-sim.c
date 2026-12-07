@@ -165,7 +165,7 @@ static void wait_ready(short events)
         if (events == POLLIN && qemu_force_shutdown_requested()) {
             error_report("vms: host shutdown request while waiting for "
                          "controller %s (vm=%u)", sock_path, vm_id);
-            exit(1);
+            exit(VMS_NET_EXIT_SIGNAL);
         }
         n = poll(&p, 1, MIN((left + SCALE_MS - 1) / SCALE_MS, WAIT_STEP_MS));
         if (n > 0) {

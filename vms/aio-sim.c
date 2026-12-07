@@ -1056,9 +1056,16 @@ static void shutdown_notify(Notifier *n, void *data)
 
 static Notifier shutdown_notifier = { .notify = shutdown_notify };
 
-/* Marks stop and start in the trace, so a check can find work while stopped. */
+/*
+ * Marks stop and start in the trace, so a check can find work while stopped.
+ * The stop at shutdown comes when the main loop takes the request, a host
+ * time: an idle guest can warp the clock before it. That stop is not traced.
+ */
 static void state_change(void *opaque, bool running, RunState state)
 {
+    if (state == RUN_STATE_SHUTDOWN) {
+        return;
+    }
     fprintf(trace, "%s now=%" PRId64 "\n", running ? "resume" : "pause",
             qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
     fflush(trace);

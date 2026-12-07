@@ -65,12 +65,18 @@ typedef struct Entry {
     int64_t bytes;
     int kind;
     bool fault;
+    /* The fault is in fault_total: submitted before the shutdown request. */
+    bool counted;
     /* The bytes at offset before this write, for a crash cut; or NULL. */
     uint8_t *undo;
     /* Submitted by a vCPU: a device request, not a debug request (HMP). */
     bool vcpu;
     bool ready;
     bool taken;
+#ifdef CONFIG_VMS_TEST_HOOKS
+    /* A delay timer of the test hook holds the entry. */
+    bool delayed;
+#endif
     VirtIODevice *vdev;
     VirtQueue *vq;
     uint32_t head;
@@ -110,8 +116,16 @@ static bool strict;
 /* crash-file: the path of the crash file; NULL when no undo is kept. */
 static char *crash_file;
 static uint64_t undo_total;
-/* Requests with a fault since the start, at submit. */
+/*
+ * Requests with a fault since the start, counted at submit. A request that
+ * the guest submits after its shutdown request is not counted: its time is
+ * set by the host.
+ */
 static uint64_t fault_total;
+/* The largest slice end given to vms_aio_faults: reported counts stay valid. */
+static int64_t faults_reported;
+/* True while a submit runs. The overlap wait and the undo read poll the main loop. */
+static bool submitting;
 
 static uint64_t mix(uint64_t x)
 {
@@ -368,6 +382,27 @@ static uint8_t *undo_read(BlockBackend *blk, int64_t offset, int64_t bytes)
     return buf;
 }
 
+#ifdef CONFIG_VMS_TEST_HOOKS
+typedef struct Nest {
+    BlockBackend *blk;
+    int64_t offset;
+    int64_t bytes;
+} Nest;
+
+static void nest_cb(void *opaque, int ret)
+{
+}
+
+/* Negative test only: a write of the same range, submitted by a bottom half. */
+static void nest_bh(void *opaque)
+{
+    Nest *n = opaque;
+
+    vms_aio_submit(n, n->offset, n->bytes, VMS_AIO_WRITE, n->blk, nest_cb,
+                   NULL);
+}
+#endif
+
 void vms_aio_submit(void *acb, int64_t offset, int64_t bytes, int kind,
                     BlockBackend *blk, void (*cb)(void *opaque, int ret),
                     void *opaque)
@@ -395,6 +430,26 @@ void vms_aio_submit(void *acb, int64_t offset, int64_t bytes, int kind,
         }
         return;
     }
+    qemu_mutex_lock(&lock);
+    if (submitting) {
+        qemu_mutex_unlock(&lock);
+        /*
+         * A request that a bottom half submits while another submit polls
+         * would start on the host before the first one: the image order
+         * would differ from the seq order.
+         */
+        if (strict) {
+            strict_exit(blk, "nested submit", "submit during a submit poll");
+        }
+        if (trace) {
+            fprintf(trace, "pass bytes=%" PRId64 " blk=%s nested=1\n", bytes,
+                    blk_name(blk));
+            fflush(trace);
+        }
+        return;
+    }
+    submitting = true;
+    qemu_mutex_unlock(&lock);
     dev = blk_get_attached_dev(blk);
     e = g_new0(Entry, 1);
     e->acb = acb;
@@ -411,7 +466,8 @@ void vms_aio_submit(void *acb, int64_t offset, int64_t bytes, int kind,
     qemu_mutex_lock(&lock);
     e->seq = next_seq++;
     e->fault = fault_draw(e->seq, kind);
-    fault_total += e->fault;
+    e->counted = !qemu_shutdown_requested_get();
+    fault_total += e->fault && e->counted;
     /* The block layer rejects a larger request later; clamp to the bound. */
     lat = model->base_ns + model->per_kib_ns *
           (uint64_t)(MIN(MAX(bytes, 0), BDRV_REQUEST_MAX_BYTES) >> 10);
@@ -445,6 +501,17 @@ void vms_aio_submit(void *acb, int64_t offset, int64_t bytes, int kind,
             fflush(trace);
         }
         qemu_mutex_unlock(&lock);
+#ifdef CONFIG_VMS_TEST_HOOKS
+        /* Negative test only: VMS_AIO_NEST_SUBMIT runs a submit in the wait. */
+        if (getenv("VMS_AIO_NEST_SUBMIT")) {
+            Nest *n = g_new0(Nest, 1);
+
+            n->blk = blk;
+            n->offset = offset;
+            n->bytes = bytes;
+            aio_bh_schedule_oneshot(qemu_get_aio_context(), nest_bh, n);
+        }
+#endif
         AIO_WAIT_WHILE_UNLOCKED(NULL, overlap_unfinished(blk, offset, bytes,
                                                          kind));
         qemu_mutex_lock(&lock);
@@ -468,6 +535,7 @@ void vms_aio_submit(void *acb, int64_t offset, int64_t bytes, int kind,
     g_hash_table_insert(table, acb, e);
     queue = g_list_insert_sorted(queue, e, entry_cmp);
     arm_locked();
+    submitting = false;
     qemu_mutex_unlock(&lock);
 }
 
@@ -506,12 +574,15 @@ bool vms_aio_hold(void *acb, int ret)
 #ifdef CONFIG_VMS_TEST_HOOKS
     /*
      * Negative test only: VMS_AIO_READY_DELAY_MS marks the host part of a
-     * write finished that many ms of host time later.
+     * write finished that many ms of host time later; with
+     * VMS_AIO_READY_DELAY_ALL, of every request.
      */
-    if (getenv("VMS_AIO_READY_DELAY_MS") && e->kind == VMS_AIO_WRITE) {
+    if (getenv("VMS_AIO_READY_DELAY_MS") &&
+        (e->kind == VMS_AIO_WRITE || getenv("VMS_AIO_READY_DELAY_ALL"))) {
         Late *l = g_new0(Late, 1);
 
         l->e = e;
+        e->delayed = true;
         l->t = aio_timer_new(qemu_get_aio_context(), QEMU_CLOCK_REALTIME,
                              SCALE_MS, ready_late, l);
         timer_mod(l->t, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) +
@@ -575,6 +646,7 @@ static void cancel_bh(void *opaque)
 void vms_aio_cancel_async(BlockAIOCB *acb)
 {
     Entry *e;
+    uint64_t total;
 
     if (!model) {
         return;
@@ -592,12 +664,26 @@ void vms_aio_cancel_async(BlockAIOCB *acb)
     queue = g_list_remove(queue, e);
     arm_locked();
     if (!qatomic_load_acquire(&e->ready)) {
+        /*
+         * The host result replaces the fault. Take the fault out of the count
+         * unless a slice end at or after the deadline already reported it.
+         */
+        if (e->fault && e->counted && e->deadline > faults_reported) {
+            fault_total--;
+        }
         g_hash_table_remove(table, acb);
+        total = fault_total;
         qemu_mutex_unlock(&lock);
         if (trace) {
-            fprintf(trace, "cancel seq=%" PRIu64 " host=1\n", e->seq);
+            fprintf(trace, "cancel seq=%" PRIu64 " host=1 faults=%" PRIu64 "\n",
+                    e->seq, total);
             fflush(trace);
         }
+#ifdef CONFIG_VMS_TEST_HOOKS
+        if (e->delayed) {
+            return;
+        }
+#endif
         entry_free(e);
         return;
     }
@@ -614,11 +700,12 @@ uint64_t vms_aio_faults(int64_t at)
         return 0;
     }
     qemu_mutex_lock(&lock);
+    faults_reported = MAX(faults_reported, at);
     n = fault_total;
     for (GList *l = queue; l; l = l->next) {
         Entry *e = l->data;
 
-        n -= e->fault && e->deadline > at;
+        n -= e->fault && e->counted && e->deadline > at;
     }
     qemu_mutex_unlock(&lock);
     return n;
@@ -879,6 +966,7 @@ static bool queue_load(QEMUFile *f, void *pv, size_t size,
         bytes = qemu_get_be64(f);
         e->kind = qemu_get_be32(f);
         e->fault = qemu_get_byte(f);
+        e->counted = true;
         undo = qemu_get_be64(f);
         if (offset > INT64_MAX || bytes > BDRV_REQUEST_MAX_BYTES ||
             (undo && undo != bytes) || undo > UNDO_MAX - undo_total) {

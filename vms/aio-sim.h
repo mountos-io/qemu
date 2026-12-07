@@ -118,7 +118,8 @@ void vms_aio_cancel_async(BlockAIOCB *acb);
 
 /*
  * Requests with a fault that complete at or before the virtual time "at",
- * since the start of the run (a snapshot keeps the count).
+ * since the start of the run (a snapshot keeps the count). Requests that the
+ * guest submits after its shutdown request are not counted.
  */
 uint64_t vms_aio_faults(int64_t at);
 

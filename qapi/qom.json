@@ -867,6 +867,8 @@
 # @eio-read-ppm: reads per million that fail with EIO
 # @eio-write-ppm: writes per million that fail with EIO
 # @eio-flush-ppm: flushes per million that fail with EIO
+# @eio-write-lost-ppm: failed writes per million that are lost
+# @eio-write-torn-ppm: failed writes per million that are torn
 # @atomic-bytes: size of the unit that a torn write keeps or loses
 # @undo-max-mib: largest undo data of the kept and unflushed writes
 # @crash-file: file of the kept writes and their undo bytes at a save
@@ -877,6 +879,7 @@
   'data': { '*seed': 'uint64', '*base-ns': 'uint64', '*per-kib-ns': 'uint64',
             '*jitter-ns': 'uint64', '*eio-read-ppm': 'uint64',
             '*eio-write-ppm': 'uint64', '*eio-flush-ppm': 'uint64',
+            '*eio-write-lost-ppm': 'uint64', '*eio-write-torn-ppm': 'uint64',
             '*atomic-bytes': 'uint64', '*undo-max-mib': 'uint64',
             '*crash-file': 'str', '*trace': 'str', '*strict': 'bool' } }
 

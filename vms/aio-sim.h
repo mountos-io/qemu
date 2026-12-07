@@ -3,8 +3,9 @@
  *
  * With the object "-object vms-aio-model,id=<id>,seed=<n>,base-ns=<n>,
  * per-kib-ns=<n>,jitter-ns=<n>[,eio-read-ppm=<n>][,eio-write-ppm=<n>]
- * [,eio-flush-ppm=<n>][,atomic-bytes=<n>][,undo-max-mib=<n>]
- * [,crash-file=<path>][,trace=<path>][,strict=on]" present, every request issued
+ * [,eio-flush-ppm=<n>][,eio-write-lost-ppm=<n>][,eio-write-torn-ppm=<n>]
+ * [,atomic-bytes=<n>][,undo-max-mib=<n>][,crash-file=<path>][,trace=<path>]
+ * [,strict=on]" present, every request issued
  * through the block backend completes at a deadline on the virtual clock
  * instead of when the host finishes it. The deadline depends only on the model settings and the request
  * order, so the guest sees the same completion times in every run.
@@ -34,16 +35,21 @@
  * another request.
  * A failed write has a seeded fate: all its atomic units reach the image
  * (kept), none (lost), or a subset with at least one of each (torn; a write
- * of one unit is kept). A unit is atomic-bytes (default 512, a power of two
- * from 512 to 1 MiB) of the disk, aligned to the disk start. The trace marks
+ * of one unit is kept). eio-write-lost-ppm and eio-write-torn-ppm give the
+ * share of failed writes (per million) that are lost and torn; the rest are
+ * kept. Their sum must be at most 1000000. With one of them set, the other is
+ * 0. With neither set, each fate has one third. A unit is atomic-bytes
+ * (default 512, a power of two from 512 to 1 MiB) of the disk, aligned to the
+ * disk start. The trace marks
  * each failed request with "fault=eio" on its submit line, the fate of a
  * failed write, and the kind (VMS_AIO_READ, VMS_AIO_WRITE, VMS_AIO_FLUSH or
  * VMS_AIO_OTHER) at the end of that line.
  *
  * Host errors: a request that the host fails (a full host disk, a host EIO)
  * was not drawn by the model, so the run does not replay. With strict=on it
- * ends QEMU with status VMS_AIO_EXIT_STRICT; else the trace has a
- * "host-error" line and the guest sees the error.
+ * ends QEMU with status VMS_AIO_EXIT_HOST_IO; else the trace has a
+ * "host-error" line and the guest sees the error. A failed undo read (below)
+ * also ends QEMU with status VMS_AIO_EXIT_HOST_IO.
  *
  * Crash file: with crash-file set, each write reads the bytes it replaces
  * (the undo bytes) before it starts. The model is a disk with a volatile
@@ -53,9 +59,11 @@
  * durable at its completion; it stays in the file only over an older
  * unflushed write. A flush that fails leaves the writes it covers stuck, as a
  * cache that may have lost them: no later flush makes them durable, and a
- * crash gives them a seeded fate. Each save writes the kept writes and the
- * unflushed writes, with their undo bytes, to that path. A crash restore can
- * then lose or tear each of them on a copy of the disk. Overlapping writes
+ * crash gives them a seeded fate. A stuck write that newer durable or flushed
+ * writes cover in full leaves the model: a crash cannot show its bytes. Each
+ * save writes the kept writes and the unflushed writes, with their undo bytes,
+ * to that path. A crash restore can then lose or tear each of them on a copy
+ * of the disk. Overlapping writes
  * complete in submit order, so a flush that covers a write also covers each
  * older write under it, and the undo of an unflushed write never goes under
  * a newer durable or flushed write. The undo bytes of all kept and unflushed
@@ -78,7 +86,7 @@
  * status VMS_AIO_EXIT_STRICT. The trace marks
  * each release before the deadline with "early=<reason>".
  *
- * Snapshot: section "vms-aio" (version 5) holds the model settings (with the
+ * Snapshot: section "vms-aio" (version 7) holds the model settings (with the
  * fault rates), next_seq, the fault count, the kept requests with their
  * deadlines and the unflushed writes, so a restored VM completes them at the
  * same virtual times and a later cut keeps them. A load under other model
@@ -90,9 +98,17 @@
  * request, VMS_AIO_REPORTED marks each deadline as reported at submit, and
  * VMS_AIO_SHUTDOWN_SEQ=<n> makes a guest shutdown request after the submit of
  * seq n and releases each kept request before the main loop takes it
- * (negative tests only).
+ * (negative tests only). Such a build also adds "steps=<n>" to the save line
+ * of the trace: the steps of the unflushed-write list scans so far.
  * The trace ends at the shutdown request: between the request and the stop
- * the VM runs for a host time, so no line is written in that window.
+ * the VM runs for a host time, so no line is written in that window. When the
+ * VM runs again (shutdown action pause, then a reset and cont), the trace
+ * starts again.
+ *
+ * Shutdown window: the replay guarantee ends at the guest shutdown request.
+ * Serial output and disk content that the VM makes between the request and
+ * the stop depend on host time, so they are outside the guarantee. A guest
+ * that ends through an exit device has no such window.
  *
  * Exit paths: a strict refusal, a stall exit and a protocol error call exit()
  * directly, with the big lock held. They skip the QEMU shutdown. A state file
@@ -117,6 +133,13 @@
  * exit device (odd values only) cannot give it.
  */
 #define VMS_AIO_EXIT_STRICT 122
+
+/*
+ * Exit status for a host I/O error under strict=on: a request that the host
+ * failed without a model draw, or a failed undo read. A full or failing host
+ * disk is a host fault, not a model limit, so it has its own even status.
+ */
+#define VMS_AIO_EXIT_HOST_IO 118
 
 /* Kind of a block request. */
 #define VMS_AIO_OTHER 0

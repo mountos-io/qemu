@@ -467,6 +467,12 @@ void vms_aio_submit(void *acb, int64_t offset, int64_t bytes, int kind,
     e->seq = next_seq++;
     e->fault = fault_draw(e->seq, kind);
     e->counted = !qemu_shutdown_requested_get();
+#ifdef CONFIG_VMS_TEST_HOOKS
+    /* Negative test only: VMS_AIO_UNCOUNTED acts as a set shutdown request. */
+    if (getenv("VMS_AIO_UNCOUNTED")) {
+        e->counted = false;
+    }
+#endif
     fault_total += e->fault && e->counted;
     /* The block layer rejects a larger request later; clamp to the bound. */
     lat = model->base_ns + model->per_kib_ns *
@@ -526,6 +532,16 @@ void vms_aio_submit(void *acb, int64_t offset, int64_t bytes, int kind,
         e->undo = undo_read(blk, offset, bytes);
         qemu_mutex_lock(&lock);
     }
+#ifdef CONFIG_VMS_TEST_HOOKS
+    /*
+     * Negative test only: VMS_AIO_REPORTED acts as a slice end at the deadline
+     * that is already reported. A real report is at the current clock, and
+     * fire takes each request at its deadline, so a cancel does not see it.
+     */
+    if (getenv("VMS_AIO_REPORTED")) {
+        faults_reported = MAX(faults_reported, e->deadline);
+    }
+#endif
     if (trace) {
         fprintf(trace, "submit seq=%" PRIu64 " bytes=%" PRId64 " now=%" PRId64 " deadline=%" PRId64 "%s kind=%d\n",
                 e->seq, bytes, now, e->deadline, e->fault ? " fault=eio" : "",
@@ -574,11 +590,9 @@ bool vms_aio_hold(void *acb, int ret)
 #ifdef CONFIG_VMS_TEST_HOOKS
     /*
      * Negative test only: VMS_AIO_READY_DELAY_MS marks the host part of a
-     * write finished that many ms of host time later; with
-     * VMS_AIO_READY_DELAY_ALL, of every request.
+     * write finished that many ms of host time later.
      */
-    if (getenv("VMS_AIO_READY_DELAY_MS") &&
-        (e->kind == VMS_AIO_WRITE || getenv("VMS_AIO_READY_DELAY_ALL"))) {
+    if (getenv("VMS_AIO_READY_DELAY_MS") && e->kind == VMS_AIO_WRITE) {
         Late *l = g_new0(Late, 1);
 
         l->e = e;
@@ -730,7 +744,9 @@ unsigned vms_aio_pending(void)
  * fault_total u64, count u32, then per entry in queue order: seq u64,
  * deadline u64, ret u32, device path (u32 length and bytes), queue index u32,
  * head u32, in_len u32, status address u64, offset u64, bytes u64, kind u32,
- * fault u8, undo length u64 (0 or bytes) and the undo bytes.
+ * fault u8 (1 only for a fault in fault_total), undo length u64 (0 or bytes)
+ * and the undo bytes. A load counts each restored fault: the saved
+ * fault_total holds it.
  * Only virtio-blk requests without merging (request-merging=off) on a split
  * ring are supported. Save fails for any other request, for a request that
  * no vCPU submitted (HMP qemu-io), or for a request the host has not
@@ -816,7 +832,8 @@ static bool save_entry(QEMUFile *f, Entry *e, Error **errp)
     qemu_put_be64(f, e->offset);
     qemu_put_be64(f, e->bytes);
     qemu_put_be32(f, e->kind);
-    qemu_put_byte(f, e->fault);
+    /* ret holds the fault; the byte only keeps the count consistent. */
+    qemu_put_byte(f, e->fault && e->counted);
     qemu_put_be64(f, e->undo ? e->bytes : 0);
     if (e->undo) {
         qemu_put_buffer(f, e->undo, e->bytes);

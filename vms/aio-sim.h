@@ -54,9 +54,11 @@
  * requests with their deadlines, so a restored VM completes them at the same
  * virtual times. A load under other model settings fails.
  * In a build with vms-test-hooks, VMS_AIO_SAVE_SKIP set writes no kept
- * requests, VMS_AIO_HOLD_ANY keeps the requests of any device, and
+ * requests, VMS_AIO_HOLD_ANY keeps the requests of any device,
  * VMS_AIO_READY_DELAY_MS=<n> marks the host part of each write finished n ms
- * of host time later (negative tests only).
+ * of host time later, VMS_AIO_UNCOUNTED counts no fault as after a shutdown
+ * request, and VMS_AIO_REPORTED marks each deadline as reported at submit
+ * (negative tests only).
  *
  * Exit paths: a strict refusal, a stall exit and a protocol error call exit()
  * directly, with the big lock held. They skip the QEMU shutdown. A state file

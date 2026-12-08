@@ -86,10 +86,10 @@
  * drive_del) ends QEMU with status VMS_AIO_EXIT_STRICT when it finds a kept
  * request. The device marks its own drains (virtio-blk reset and unrealize).
  * A drain of all backends while the VM is stopped releases nothing. A drain of
- * one backend by its device (blk_drain: reset, unplug) releases in every run
- * state. A cancel releases the request now; with strict=on it ends QEMU with
- * status VMS_AIO_EXIT_STRICT. The trace marks
- * each release before the deadline with "early=<reason>".
+ * one backend (blk_drain: a device reset or unplug, or blk_remove_bs before
+ * the root goes) releases in every run state. A cancel releases the request
+ * now; with strict=on it ends QEMU with status VMS_AIO_EXIT_STRICT. The trace
+ * marks each release before the deadline with "early=<reason>".
  *
  * Snapshot: section "vms-aio" (version 8) holds the model settings (with the
  * fault rates), next_seq, the fault count, the fault keys, the kept
@@ -185,8 +185,8 @@ bool vms_aio_hold(void *acb, int ret);
 
 /*
  * Releases the kept requests of blk now, in deadline order, when the VM runs
- * or "device" is true (the end of blk_drain) and the device of blk marked
- * the drain. Call it after blk is quiesced.
+ * or "device" is true (the end of blk_drain, so none is left when the root of
+ * blk goes). Call it after blk is quiesced.
  */
 void vms_aio_drain(BlockBackend *blk, bool device);
 
@@ -201,7 +201,8 @@ void vms_aio_forget(BlockBackend *blk);
  * Marks the next blk_drain of blk as a drain by its device (virtio-blk reset
  * and unrealize); NULL, at the end of blk_drain, ends it. The drain of the
  * quiesce inside it is a drain by the device too, and strict=on allows it.
- * A blk_drain without the mark is a host drain.
+ * The quiesce of a blk_drain without the mark is a host drain: while the VM
+ * runs, strict=on ends QEMU when it finds a kept request.
  */
 void vms_aio_device_drain(BlockBackend *blk);
 

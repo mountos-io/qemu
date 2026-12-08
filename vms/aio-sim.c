@@ -173,7 +173,7 @@ static bool exiting;
  * runs again (shutdown action pause, then a reset and cont).
  */
 static bool shut;
-/* The backend inside blk_drain, set and read in the main loop thread. */
+/* The backend whose device marked its blk_drain; main loop thread only. */
 static BlockBackend *device_drain;
 /* strict=on: a request the model cannot keep, or a cancel, ends QEMU. */
 static bool strict;
@@ -1375,8 +1375,6 @@ void vms_aio_drain(BlockBackend *blk, bool device)
 {
     Entry *e;
 
-    /* A blk_drain that the device did not mark is a host drain. */
-    device = device && blk == device_drain;
     if (!model || exiting || (!device && !runstate_is_running())) {
         return;
     }

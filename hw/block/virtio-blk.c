@@ -1714,6 +1714,7 @@ static void virtio_blk_stop_ioeventfd(VirtIODevice *vdev)
     s->ioeventfd_started = false;
 
     /* Wait for virtio_blk_dma_restart_bh() and in flight I/O to complete */
+    vms_aio_device_drain(s->conf.conf.blk);
     blk_drain(s->conf.conf.blk);
 
     /*

@@ -424,76 +424,205 @@ static bool dirty_under_locked(GList *upto, BlockBackend *blk, int64_t offset,
     return false;
 }
 
-typedef struct Span {
-    int64_t start;
-    int64_t end;
-} Span;
-
-static gint span_cmp(gconstpointer a, gconstpointer b)
-{
-    const Span *x = a, *y = b;
-
-    return x->start < y->start ? -1 : x->start > y->start;
-}
-
 /*
- * Caller holds the lock. True when durable records of the backend of s, newer
- * than s by release and by seq, cover each byte of s. "spans" is scratch.
+ * A segment tree over the gaps of the sorted offsets "at": leaf i is the
+ * range from at[i] to at[i + 1]. Each node holds the least (lo) and the most
+ * (hi) value of its leaves and a raise that its children do not have yet
+ * (tag). All values start at 0 and only go up.
  */
-static bool dirty_covered_locked(Dirty *s, GArray *spans)
+typedef struct Cover {
+    int64_t *at;
+    guint n;
+    uint64_t *lo;
+    uint64_t *hi;
+    uint64_t *tag;
+} Cover;
+
+static gint offset_cmp(gconstpointer a, gconstpointer b)
 {
-    int64_t at = s->offset, end = s->offset + s->bytes;
+    int64_t x = *(const int64_t *)a, y = *(const int64_t *)b;
 
-    g_array_set_size(spans, 0);
-    for (GList *l = dirty.head; l; l = l->next) {
-        Dirty *d = l->data;
+    return x < y ? -1 : x > y;
+}
 
-        SCAN_STEP();
-        if (d->blk == s->blk && d->durable && d->rel > s->rel &&
-            d->seq > s->seq && d->offset < end && at < d->offset + d->bytes) {
-            Span p = { MAX(d->offset, at), MIN(d->offset + d->bytes, end) };
+/* Makes c over the offsets in "at", which it takes and sorts. */
+static void cover_init(Cover *c, GArray *at)
+{
+    guint n = 0, leaves;
 
-            g_array_append_val(spans, p);
+    g_array_sort(at, offset_cmp);
+    for (guint i = 0; i < at->len; i++) {
+        if (!n || g_array_index(at, int64_t, i) !=
+                  g_array_index(at, int64_t, n - 1)) {
+            g_array_index(at, int64_t, n++) = g_array_index(at, int64_t, i);
         }
     }
-    g_array_sort(spans, span_cmp);
-    for (guint i = 0; i < spans->len && at < end; i++) {
-        Span *p = &g_array_index(spans, Span, i);
+    c->n = n;
+    c->at = (int64_t *)g_array_free(at, FALSE);
+    leaves = MAX(n, 2) - 1;
+    c->lo = g_new0(uint64_t, 4 * leaves);
+    c->hi = g_new0(uint64_t, 4 * leaves);
+    c->tag = g_new0(uint64_t, 4 * leaves);
+}
 
-        if (p->start > at) {
-            return false;
+static void cover_free(Cover *c)
+{
+    g_free(c->at);
+    g_free(c->lo);
+    g_free(c->hi);
+    g_free(c->tag);
+}
+
+/* Index of offset x, which must be in c. */
+static guint cover_index(Cover *c, int64_t x)
+{
+    guint l = 0, r = c->n;
+
+    while (l < r) {
+        guint m = l + (r - l) / 2;
+
+        if (c->at[m] < x) {
+            l = m + 1;
+        } else {
+            r = m;
         }
-        at = MAX(at, p->end);
     }
-    return at >= end;
+    assert(l < c->n && c->at[l] == x);
+    return l;
+}
+
+static void cover_apply(Cover *c, guint node, uint64_t v)
+{
+    c->lo[node] = MAX(c->lo[node], v);
+    c->hi[node] = MAX(c->hi[node], v);
+    c->tag[node] = MAX(c->tag[node], v);
 }
 
 /*
- * Caller holds the lock. Frees each stuck record of blk that newer durable
- * records cover in full. A crash keeps a durable record and undoes from the
- * newest write, so the undo bytes of such a record never reach the crash
- * disk; each other fate depends only on its own seq. The crash disk stays
- * the same, and a guest that writes a block again after a failed flush does
- * not hold undo bytes until the undo limit.
+ * Raises each leaf in l..r-1 to at least v; with "most" set, gives the most
+ * value of those leaves, else the least. Node "node" holds leaves nl..nr-1.
+ */
+static uint64_t cover_walk(Cover *c, guint node, guint nl, guint nr,
+                           guint l, guint r, uint64_t v, bool most)
+{
+    guint mid = nl + (nr - nl) / 2;
+    uint64_t a, b;
+
+    SCAN_STEP();
+    if (l <= nl && nr <= r) {
+        cover_apply(c, node, v);
+        return most ? c->hi[node] : c->lo[node];
+    }
+    cover_apply(c, 2 * node, c->tag[node]);
+    cover_apply(c, 2 * node + 1, c->tag[node]);
+    c->tag[node] = 0;
+    a = l < mid ? cover_walk(c, 2 * node, nl, mid, l, r, v, most) :
+        most ? 0 : UINT64_MAX;
+    b = mid < r ? cover_walk(c, 2 * node + 1, mid, nr, l, r, v, most) :
+        most ? 0 : UINT64_MAX;
+    c->lo[node] = MIN(c->lo[2 * node], c->lo[2 * node + 1]);
+    c->hi[node] = MAX(c->hi[2 * node], c->hi[2 * node + 1]);
+    return most ? MAX(a, b) : MIN(a, b);
+}
+
+/*
+ * Raises each leaf of the bytes of d to at least v. Gives the most value of
+ * those leaves with "most" set, else the least.
+ */
+static uint64_t cover_range(Cover *c, Dirty *d, uint64_t v, bool most)
+{
+    return cover_walk(c, 1, 0, c->n - 1, cover_index(c, d->offset),
+                      cover_index(c, d->offset + d->bytes), v, most);
+}
+
+typedef struct Rec {
+    GList *link;
+    Dirty *d;
+} Rec;
+
+/* Newer release first. */
+static gint rec_cmp(gconstpointer a, gconstpointer b)
+{
+    const Rec *x = a, *y = b;
+
+    return x->d->rel > y->d->rel ? -1 : x->d->rel < y->d->rel;
+}
+
+/*
+ * Caller holds the lock. Frees each stuck record of blk that durable records
+ * of blk, newer by release and by seq, cover in full. A crash keeps a
+ * durable record and undoes from the newest write, so the undo bytes of such
+ * a record never reach the crash disk; each other fate depends only on its
+ * own seq. The crash disk stays the same, and a guest that writes a block
+ * again after a failed flush does not hold undo bytes until the undo limit.
+ * The records go from the newest release to the oldest: each leaf holds the
+ * highest seq of the durable records over it, so a stuck record is covered
+ * when the least of its leaves is above its seq. This pass frees no durable
+ * record, so the result does not depend on the order of the frees.
  */
 static void dirty_free_covered_locked(BlockBackend *blk)
 {
-    g_autoptr(GArray) spans = NULL;
-    GList *l = dirty.head;
+    g_autoptr(GArray) recs = NULL;
+    g_autoptr(GPtrArray) covered = NULL;
+    GArray *at;
+    Cover c;
+    bool any = false;
 
     if (!stuck_total) {
         return;
     }
-    spans = g_array_new(FALSE, FALSE, sizeof(Span));
-    while (l) {
-        GList *next = l->next;
+    recs = g_array_new(FALSE, FALSE, sizeof(Rec));
+    for (GList *l = dirty.head; l; l = l->next) {
+        Dirty *d = l->data;
+        Rec r = { l, d };
+
+        SCAN_STEP();
+        if (d->blk == blk && (d->durable || d->stuck)) {
+            g_array_append_val(recs, r);
+            any = any || d->stuck;
+        }
+    }
+    if (!any) {
+        return;
+    }
+    at = g_array_sized_new(FALSE, FALSE, sizeof(int64_t), 2 * recs->len);
+    for (guint i = 0; i < recs->len; i++) {
+        Dirty *d = g_array_index(recs, Rec, i).d;
+        int64_t end = d->offset + d->bytes;
+
+        g_array_append_val(at, d->offset);
+        g_array_append_val(at, end);
+    }
+    cover_init(&c, at);
+    g_array_sort(recs, rec_cmp);
+    covered = g_ptr_array_new();
+    for (guint i = 0, j; i < recs->len; i = j) {
+        uint64_t rel = g_array_index(recs, Rec, i).d->rel;
+
+        /* A record covers only records of a lower rel. */
+        for (j = i; j < recs->len && g_array_index(recs, Rec, j).d->rel == rel;
+             j++) {
+            Rec *r = &g_array_index(recs, Rec, j);
+
+            if (r->d->stuck && cover_range(&c, r->d, 0, false) > r->d->seq) {
+                g_ptr_array_add(covered, r->link);
+            }
+        }
+        for (guint k = i; k < j; k++) {
+            Dirty *d = g_array_index(recs, Rec, k).d;
+
+            if (d->durable) {
+                cover_range(&c, d, d->seq, false);
+            }
+        }
+    }
+    cover_free(&c);
+    for (guint i = 0; i < covered->len; i++) {
+        GList *l = g_ptr_array_index(covered, i);
         Dirty *d = l->data;
 
-        if (d->blk == blk && d->stuck && dirty_covered_locked(d, spans)) {
-            g_queue_delete_link(&dirty, l);
-            dirty_free(d);
-        }
-        l = next;
+        g_queue_delete_link(&dirty, l);
+        dirty_free(d);
     }
 }
 
@@ -531,19 +660,31 @@ static void dirty_add_locked(Entry *e)
     }
 }
 
-/* True when a record in "stuck" overlaps d. */
-static bool over_stuck(GPtrArray *stuck, Dirty *d)
+/*
+ * Makes c over the offsets of the records of blk from l to the list end, for
+ * the stuck ranges of a flush walk.
+ */
+static void stuck_init(Cover *c, GList *l, BlockBackend *blk)
 {
-    for (guint i = 0; i < stuck->len; i++) {
-        Dirty *s = g_ptr_array_index(stuck, i);
+    GArray *at = g_array_new(FALSE, FALSE, sizeof(int64_t));
+
+    for (; l; l = l->next) {
+        Dirty *d = l->data;
+        int64_t end = d->offset + d->bytes;
 
         SCAN_STEP();
-        if (s->offset < d->offset + d->bytes &&
-            d->offset < s->offset + s->bytes) {
-            return true;
+        if (d->blk == blk) {
+            g_array_append_val(at, d->offset);
+            g_array_append_val(at, end);
         }
     }
-    return false;
+    cover_init(c, at);
+}
+
+/* True when a stuck range in c overlaps d. */
+static bool over_stuck(Cover *c, Dirty *d)
+{
+    return c->at && cover_range(c, d, 0, true) > 0;
 }
 
 /*
@@ -555,8 +696,11 @@ static bool over_stuck(GPtrArray *stuck, Dirty *d)
  */
 static void dirty_flush_locked(BlockBackend *blk, uint64_t upto, bool ok)
 {
-    /* The stuck records of blk before l: the common case has none. */
-    g_autoptr(GPtrArray) stuck = g_ptr_array_new();
+    /*
+     * A leaf above 0 is under a stuck record of blk before l. It is made at
+     * the first stuck record: the common case has none.
+     */
+    Cover stuck = { 0 };
     GList *l = dirty.head;
     bool all = upto == UINT64_MAX;
 
@@ -569,7 +713,7 @@ static void dirty_flush_locked(BlockBackend *blk, uint64_t upto, bool ok)
             if (!ok) {
                 stuck_total += d->durable || d->stuck ? 0 : d->bytes;
                 d->stuck = d->stuck || !d->durable;
-            } else if (!all && (d->stuck || over_stuck(stuck, d))) {
+            } else if (!all && (d->stuck || over_stuck(&stuck, d))) {
                 d->durable = !d->stuck;
             } else {
                 g_queue_delete_link(&dirty, l);
@@ -578,11 +722,15 @@ static void dirty_flush_locked(BlockBackend *blk, uint64_t upto, bool ok)
                 continue;
             }
         }
-        if (d->blk == blk && d->stuck) {
-            g_ptr_array_add(stuck, d);
+        if (ok && !all && d->blk == blk && d->stuck) {
+            if (!stuck.at) {
+                stuck_init(&stuck, l, blk);
+            }
+            cover_range(&stuck, d, 1, true);
         }
         l = next;
     }
+    cover_free(&stuck);
     if (!all) {
         dirty_free_covered_locked(blk);
     }

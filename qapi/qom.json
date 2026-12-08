@@ -871,6 +871,7 @@
 # @eio-write-torn-ppm: failed writes per million that are torn
 # @atomic-bytes: size of the unit that a torn write keeps or loses
 # @undo-max-mib: largest undo data of the kept and unflushed writes
+# @key-max: largest number of draw keys (device id, kind and offset)
 # @crash-file: file of the kept writes and their undo bytes at a save
 # @trace: trace file path
 # @strict: a request the model cannot keep, or a cancel, ends QEMU
@@ -881,7 +882,8 @@
             '*eio-write-ppm': 'uint64', '*eio-flush-ppm': 'uint64',
             '*eio-write-lost-ppm': 'uint64', '*eio-write-torn-ppm': 'uint64',
             '*atomic-bytes': 'uint64', '*undo-max-mib': 'uint64',
-            '*crash-file': 'str', '*trace': 'str', '*strict': 'bool' } }
+            '*key-max': 'uint64', '*crash-file': 'str', '*trace': 'str',
+            '*strict': 'bool' } }
 
 ##
 # @VmsNetLinkProperties:

@@ -4,8 +4,8 @@
  * With the object "-object vms-aio-model,id=<id>,seed=<n>,base-ns=<n>,
  * per-kib-ns=<n>,jitter-ns=<n>[,eio-read-ppm=<n>][,eio-write-ppm=<n>]
  * [,eio-flush-ppm=<n>][,eio-write-lost-ppm=<n>][,eio-write-torn-ppm=<n>]
- * [,atomic-bytes=<n>][,undo-max-mib=<n>][,crash-file=<path>][,trace=<path>]
- * [,strict=on]" present, every request issued
+ * [,atomic-bytes=<n>][,undo-max-mib=<n>][,key-max=<n>][,crash-file=<path>]
+ * [,trace=<path>][,strict=on]" present, every request issued
  * through the block backend completes at a deadline on the virtual clock
  * instead of when the host finishes it. The latency of a request depends only
  * on the model settings, its size and its draw key (below), so the guest sees
@@ -40,6 +40,11 @@
  * has the key of n. The model keeps one count for each device id, kind and
  * offset that a request used, in memory and in the snapshot. A request at a
  * negative offset has n 0 and keeps no count.
+ * The counts are at most key-max (default 1048576, at most 16777216). A
+ * request that needs one more count ends QEMU with status
+ * VMS_AIO_EXIT_STRICT and names the limit, with strict=on or not: past the
+ * limit no draw keeps the rule above, and the run ends at the same request
+ * in each run. A snapshot with more than key-max counts does not load.
  *
  * Jitter: a request completes base-ns + per-kib-ns per KiB + a jitter after
  * its submit (or later, see Overlap). The jitter is a draw below jitter-ns
@@ -106,7 +111,7 @@
  * now; with strict=on it ends QEMU with status VMS_AIO_EXIT_STRICT. The trace
  * marks each release before the deadline with "early=<reason>".
  *
- * Snapshot: section "vms-aio" (version 9) holds the model settings (with the
+ * Snapshot: section "vms-aio" (version 10) holds the model settings (with the
  * fault rates), next_seq, the fault count, the draw key counts per device
  * id, the kept requests with their deadlines and the unflushed writes, so a
  * restored VM completes them at the same virtual times, draws the same faults

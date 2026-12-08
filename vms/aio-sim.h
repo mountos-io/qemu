@@ -54,24 +54,25 @@
  * "host-error" line and the guest sees the error. A failed undo read (below)
  * also ends QEMU with status VMS_AIO_EXIT_HOST_IO.
  *
- * Crash file: with crash-file set, each write reads the bytes it replaces
- * (the undo bytes) before it starts. The model is a disk with a volatile
- * write cache: a write that the guest saw complete stays volatile (unflushed)
- * until a flush that the guest submitted after that completion completes
- * without error. A write with FUA (the guest turned the write cache off) is
- * durable at its completion; it stays in the file only over an older
- * unflushed write. A flush that fails leaves the writes it covers stuck, as a
- * cache that may have lost them: no later flush makes them durable, and a
- * crash gives them a seeded fate. A stuck write that newer durable or flushed
- * writes cover in full leaves the model: a crash cannot show its bytes. Each
- * save writes the kept writes and the unflushed writes, with their undo bytes,
- * to that path. A crash restore can then lose or tear each of them on a copy
- * of the disk. Overlapping writes
- * complete in submit order, so a flush that covers a write also covers each
- * older write under it, and the undo of an unflushed write never goes under
- * a newer durable or flushed write. The undo bytes of all kept and unflushed
- * writes are at most undo-max-mib (default 64) MiB; above that QEMU ends with
- * status VMS_AIO_EXIT_STRICT and names the limit.
+ * Crash file: with crash-file set, each write reads the bytes it replaces (the
+ * undo bytes) in its host part, before the host write. The submit does not
+ * wait for that read; the undo limit is checked at the submit. The model is a
+ * disk with a volatile write cache: a write that the guest saw complete stays
+ * volatile (unflushed) until a flush that the guest submitted after that
+ * completion completes without error. A write with FUA (the guest turned the
+ * write cache off) is durable at its completion; it stays in the file only
+ * over an older unflushed write. A flush that fails leaves the writes it
+ * covers stuck, as a cache that may have lost them: no later flush makes them
+ * durable, and a crash gives them a seeded fate. A stuck write that newer
+ * durable or flushed writes cover in full leaves the model: a crash cannot
+ * show its bytes. Each save writes the kept writes and the unflushed writes,
+ * with their undo bytes, to that path. A crash restore can then lose or tear
+ * each of them on a copy of the disk. Overlapping writes complete in submit
+ * order, so a flush that covers a write also covers each older write under it,
+ * and the undo of an unflushed write never goes under a newer durable or
+ * flushed write. The undo bytes of all kept and unflushed writes are at most
+ * undo-max-mib (default 64) MiB; above that QEMU ends with status
+ * VMS_AIO_EXIT_STRICT and names the limit.
  *
  * Not modelled: a flush that the error policy ignores (werror=ignore) is a
  * failed flush to the model, though the guest sees success. A write that

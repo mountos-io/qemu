@@ -25,6 +25,7 @@
 #include "hw/core/qdev.h"
 #include "system/block-backend.h"
 #include "block/block-io.h"
+#include "block/block_int-io.h"
 #include "block/graph-lock.h"
 #include "system/dma.h"
 #include "system/runstate.h"
@@ -84,6 +85,11 @@ typedef struct Entry {
     bool counted;
     /* The bytes at offset before this write, for a crash cut; or NULL. */
     uint8_t *undo;
+    /*
+     * The undo bytes are in undo_total, and the host part of the write reads
+     * them before it writes.
+     */
+    bool undo_due;
     /* Submitted by a vCPU: a device request, not a debug request (HMP). */
     bool vcpu;
     bool ready;
@@ -207,7 +213,7 @@ static uint64_t scan_steps;
 static uint64_t fault_total;
 /* The largest slice end given to vms_aio_faults: reported counts stay valid. */
 static int64_t faults_reported;
-/* True while a submit runs. The overlap wait and the undo read poll the main loop. */
+/* True while a submit runs. The overlap wait polls the main loop. */
 static bool submitting;
 
 /*
@@ -429,7 +435,7 @@ static void arm_locked(void)
 /* Frees an entry that left the queue, with its undo bytes. */
 static void entry_free(Entry *e)
 {
-    if (e->undo) {
+    if (e->undo || e->undo_due) {
         qemu_mutex_lock(&lock);
         undo_total -= e->bytes;
         qemu_mutex_unlock(&lock);
@@ -985,15 +991,19 @@ static void host_io_exit(BlockBackend *blk, const char *what, const char *why)
 
 /*
  * The bytes of blk at offset before a write, read below the backend, so the
- * read does not enter the model or wait for a drained backend.
+ * read does not enter the model or wait for a drained backend. It runs in
+ * the coroutine of the write, before the host write: the submit does not
+ * wait for it, and a request over the write waits at its submit until the
+ * host part of the write (this read included) is finished.
  */
-static uint8_t *undo_read(BlockBackend *blk, int64_t offset, int64_t bytes)
+static uint8_t *coroutine_fn undo_read(BlockBackend *blk, int64_t offset,
+                                       int64_t bytes)
 {
     uint8_t *buf = g_malloc(bytes);
     int ret;
 
-    GRAPH_RDLOCK_GUARD_MAINLOOP();
-    ret = bdrv_pread((BdrvChild *)blk_root(blk), offset, bytes, buf, 0);
+    GRAPH_RDLOCK_GUARD();
+    ret = bdrv_co_pread((BdrvChild *)blk_root(blk), offset, bytes, buf, 0);
     if (ret < 0) {
         g_free(buf);
         host_io_exit(blk, "undo read for a crash cut", strerror(-ret));
@@ -1183,9 +1193,7 @@ void vms_aio_submit(void *acb, int64_t offset, int64_t bytes, int kind,
             strict_exit(blk, "undo of kept and unflushed writes", limit);
         }
         undo_total += bytes;
-        qemu_mutex_unlock(&lock);
-        e->undo = undo_read(blk, offset, bytes);
-        qemu_mutex_lock(&lock);
+        e->undo_due = true;
     }
 #ifdef CONFIG_VMS_TEST_HOOKS
     /*
@@ -1288,6 +1296,8 @@ int coroutine_fn vms_aio_write(void *acb, BlockBackend *blk, int64_t offset,
                                BdrvRequestFlags flags, VmsAioWriteFn *wr)
 {
     Entry *e = NULL;
+    g_autofree uint8_t *undo = NULL;
+    bool due;
     int fate = FATE_KEPT;
     uint64_t draw = 0;
     int64_t u, n, j, pos, end;
@@ -1296,6 +1306,18 @@ int coroutine_fn vms_aio_write(void *acb, BlockBackend *blk, int64_t offset,
     if (model) {
         qemu_mutex_lock(&lock);
         e = g_hash_table_lookup(table, acb);
+        due = e && e->undo_due;
+        qemu_mutex_unlock(&lock);
+        if (due) {
+            undo = undo_read(blk, offset, bytes);
+        }
+        qemu_mutex_lock(&lock);
+        /* A cancel frees an entry that is not ready: look it up again. */
+        e = g_hash_table_lookup(table, acb);
+        if (e && due) {
+            e->undo = g_steal_pointer(&undo);
+            e->undo_due = false;
+        }
         if (e && e->fault && e->kind == VMS_AIO_WRITE) {
             fate = e->fate;
             draw = e->draw;

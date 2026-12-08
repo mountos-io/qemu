@@ -2112,7 +2112,6 @@ void blk_drain(BlockBackend *blk)
     BlockDriverState *bs = blk_bs(blk);
     GLOBAL_STATE_CODE();
 
-    vms_aio_device_drain(blk);
     if (bs) {
         bdrv_ref(bs);
         bdrv_drained_begin(bs);

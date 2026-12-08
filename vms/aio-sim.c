@@ -1375,6 +1375,8 @@ void vms_aio_drain(BlockBackend *blk, bool device)
 {
     Entry *e;
 
+    /* A blk_drain that the device did not mark is a host drain. */
+    device = device && blk == device_drain;
     if (!model || exiting || (!device && !runstate_is_running())) {
         return;
     }

@@ -37,6 +37,7 @@
 #include "hw/virtio/virtio-access.h"
 #include "hw/virtio/virtio-blk-common.h"
 #include "qemu/coroutine.h"
+#include "vms/aio-sim.h"
 
 /* Internal buffer size limit for zone report */
 #define VIRTIO_BLK_MAX_ZONES_PER_BATCH 4096
@@ -1151,6 +1152,7 @@ static void virtio_blk_reset(VirtIODevice *vdev)
     assert(!s->ioeventfd_started);
 
     /* ...but requests may still be in flight. */
+    vms_aio_device_drain(s->blk);
     blk_drain(s->blk);
 
     /* We drop queued requests after blk_drain() because blk_drain() itself can
@@ -1859,6 +1861,7 @@ static void virtio_blk_device_unrealize(DeviceState *dev)
     VirtIOBlkConf *conf = &s->conf;
     unsigned i;
 
+    vms_aio_device_drain(s->blk);
     blk_drain(s->blk);
     del_boot_device_lchs(dev, "/disk@0,0");
     virtio_blk_vq_aio_context_cleanup(s);

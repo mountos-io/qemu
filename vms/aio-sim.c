@@ -501,6 +501,8 @@ static void cover_apply(Cover *c, guint node, uint64_t v)
 /*
  * Raises each leaf in l..r-1 to at least v; with "most" set, gives the most
  * value of those leaves, else the least. Node "node" holds leaves nl..nr-1.
+ * A range with no leaf of the node gives the identity value, so a leaf that
+ * the walk reaches is always in the range and never pushes its tag.
  */
 static uint64_t cover_walk(Cover *c, guint node, guint nl, guint nr,
                            guint l, guint r, uint64_t v, bool most)
@@ -508,6 +510,9 @@ static uint64_t cover_walk(Cover *c, guint node, guint nl, guint nr,
     guint mid = nl + (nr - nl) / 2;
     uint64_t a, b;
 
+    if (l >= r || r <= nl || nr <= l) {
+        return most ? 0 : UINT64_MAX;
+    }
     SCAN_STEP();
     if (l <= nl && nr <= r) {
         cover_apply(c, node, v);
@@ -1688,7 +1693,8 @@ static bool dirty_load_locked(QEMUFile *f, Error **errp)
         durable = qemu_get_byte(f);
         stuck = qemu_get_byte(f);
         obj = object_resolve_path_type(path, TYPE_VIRTIO_BLK, NULL);
-        if (!obj || offset > INT64_MAX || !bytes || (durable && stuck) ||
+        if (!obj || offset > INT64_MAX || !bytes ||
+            bytes > INT64_MAX - offset || (durable && stuck) ||
             offset % BDRV_SECTOR_SIZE || bytes % BDRV_SECTOR_SIZE ||
             bytes > BDRV_REQUEST_MAX_BYTES || rel > released ||
             bytes > model->undo_max_mib * MiB - undo_total) {

@@ -28,11 +28,14 @@
  *
  * Faults: eio-read-ppm, eio-write-ppm and eio-flush-ppm (0 to 1000000) give
  * the rate of reads, writes and flushes that complete with -EIO. The draw
- * uses the seed, the kind and the request seq, with a salt that the jitter
- * draw does not use, so the same requests fail in every run of the same
- * request order. A fault belongs to the request index, not to an offset:
- * one more or one fewer request before a point moves each later fault to
- * another request.
+ * uses the seed, the kind, the request offset and the count of requests of
+ * that kind at that offset before it, with a salt that the jitter draw does
+ * not use. So a fault belongs to the n-th request of a kind at an offset: one
+ * more request of another kind or at another offset does not move it. A
+ * flush has offset 0, so the n-th flush has the key of n. The fate of a
+ * failed write (below) uses the same key. For each kind with a rate above
+ * 0, the model keeps one count for each offset that a request used, in
+ * memory and in the snapshot, and all backends share the counts.
  * A failed write has a seeded fate: all its atomic units reach the image
  * (kept), none (lost), or a subset with at least one of each (torn; a write
  * of one unit is kept). eio-write-lost-ppm and eio-write-torn-ppm give the
@@ -86,11 +89,11 @@
  * status VMS_AIO_EXIT_STRICT. The trace marks
  * each release before the deadline with "early=<reason>".
  *
- * Snapshot: section "vms-aio" (version 7) holds the model settings (with the
- * fault rates), next_seq, the fault count, the kept requests with their
- * deadlines and the unflushed writes, so a restored VM completes them at the
- * same virtual times and a later cut keeps them. A load under other model
- * settings fails.
+ * Snapshot: section "vms-aio" (version 8) holds the model settings (with the
+ * fault rates), next_seq, the fault count, the fault keys, the kept
+ * requests with their deadlines and the unflushed writes, so a restored VM
+ * completes them at the same virtual times, draws the same faults, and a
+ * later cut keeps them. A load under other model settings fails.
  * In a build with vms-test-hooks, VMS_AIO_SAVE_SKIP set writes no kept
  * requests, VMS_AIO_HOLD_ANY keeps the requests of any device,
  * VMS_AIO_READY_DELAY_MS=<n> marks the host part of each write finished n ms

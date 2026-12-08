@@ -190,6 +190,8 @@ static uint64_t released;
  * one skips the scan.
  */
 static GHashTable *dirty_count;
+/* FaultKey records, one per kind and offset that a request used. */
+static GHashTable *fault_keys;
 #ifdef CONFIG_VMS_TEST_HOOKS
 /* Steps of the dirty list scans, for the save trace line (tests only). */
 static uint64_t scan_steps;
@@ -240,15 +242,75 @@ static gint entry_cmp(gconstpointer a, gconstpointer b)
 
 static void fire(void *opaque);
 
-/* True when a request fails with -EIO: the seeded draw of its seq and kind. */
-static bool fault_draw(uint64_t seq, int kind)
-{
-    uint64_t ppm = kind == VMS_AIO_READ ? model->eio_read_ppm :
-                   kind == VMS_AIO_WRITE ? model->eio_write_ppm :
-                   kind == VMS_AIO_FLUSH ? model->eio_flush_ppm : 0;
+/*
+ * Count of the requests of one kind at one offset so far. The fault draw of a
+ * request uses its kind, its offset and this count, not its seq.
+ */
+typedef struct FaultKey {
+    int kind;
+    int64_t offset;
+    uint64_t count;
+} FaultKey;
 
-    return ppm &&
-           mix(mix(model->seed + FAULT_SALT + kind) ^ mix(seq)) % PPM < ppm;
+static guint fault_key_hash(gconstpointer p)
+{
+    const FaultKey *k = p;
+
+    return mix((uint64_t)k->offset ^ ((uint64_t)k->kind << 56));
+}
+
+static gboolean fault_key_equal(gconstpointer a, gconstpointer b)
+{
+    const FaultKey *x = a, *y = b;
+
+    return x->kind == y->kind && x->offset == y->offset;
+}
+
+/* Order of keys: by kind, then by offset. */
+static int fault_key_order(const FaultKey *x, const FaultKey *y)
+{
+    if (x->kind != y->kind) {
+        return x->kind < y->kind ? -1 : 1;
+    }
+    return x->offset < y->offset ? -1 : x->offset > y->offset;
+}
+
+static gint fault_key_cmp(gconstpointer a, gconstpointer b)
+{
+    return fault_key_order(*(FaultKey *const *)a, *(FaultKey *const *)b);
+}
+
+/*
+ * Caller holds the lock. The draw key of a new request of kind at offset:
+ * mix(mix(offset) ^ n), where n counts the requests of that kind at that
+ * offset before it.
+ */
+static uint64_t fault_key_next(int kind, int64_t offset)
+{
+    FaultKey probe = { kind, offset, 0 };
+    FaultKey *k = g_hash_table_lookup(fault_keys, &probe);
+
+    if (!k) {
+        k = g_new(FaultKey, 1);
+        *k = probe;
+        g_hash_table_add(fault_keys, k);
+    }
+    return mix(mix((uint64_t)offset) ^ k->count++);
+}
+
+/* The -EIO rate of kind in parts per million. */
+static uint64_t fault_ppm(int kind)
+{
+    return kind == VMS_AIO_READ ? model->eio_read_ppm :
+           kind == VMS_AIO_WRITE ? model->eio_write_ppm :
+           kind == VMS_AIO_FLUSH ? model->eio_flush_ppm : 0;
+}
+
+/* True when a request fails with -EIO: the seeded draw of its key and kind. */
+static bool fault_draw(uint64_t key, int kind)
+{
+    return mix(mix(model->seed + FAULT_SALT + kind) ^ key) % PPM <
+           fault_ppm(kind);
 }
 
 /*
@@ -290,17 +352,18 @@ static bool torn_keeps(uint64_t t, int64_t j, int64_t n)
 static const char *const fate_names[] = { "kept", "lost", "torn" };
 
 /*
- * Fate of the failed write seq, torn only with two units or more. With the
+ * Fate of the failed write of draw key "key", torn only with two units or
+ * more. With the
  * split not set: draw % 3. Else p = draw % PPM gives lost for p below
  * eio-write-lost-ppm, torn for p below the sum of the two, else kept.
  */
-static int fate_draw(uint64_t seq, int64_t units, uint64_t *draw)
+static int fate_draw(uint64_t key, int64_t units, uint64_t *draw)
 {
     uint64_t lost = model->eio_write_lost_ppm;
     uint64_t p;
     int f;
 
-    *draw = mix(mix(model->seed + FATE_SALT) ^ mix(seq));
+    *draw = mix(mix(model->seed + FATE_SALT) ^ key);
     if (lost == FATE_SPLIT_UNSET) {
         f = *draw % 3;
     } else {
@@ -980,7 +1043,7 @@ void vms_aio_submit(void *acb, int64_t offset, int64_t bytes, int kind,
     Entry *e, *x;
     DeviceState *dev;
     const char *why;
-    uint64_t lat;
+    uint64_t lat, key;
     int64_t now;
 
     if (!model) {
@@ -1036,9 +1099,13 @@ void vms_aio_submit(void *acb, int64_t offset, int64_t bytes, int kind,
     now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     qemu_mutex_lock(&lock);
     e->seq = next_seq++;
-    e->fault = fault_draw(e->seq, kind);
-    if (e->fault && kind == VMS_AIO_WRITE) {
-        e->fate = fate_draw(e->seq, units_of(offset, bytes), &e->draw);
+    /* A kind with no fault rate draws nothing and keeps no count. */
+    if (fault_ppm(kind)) {
+        key = fault_key_next(kind, offset);
+        e->fault = fault_draw(key, kind);
+        if (e->fault && kind == VMS_AIO_WRITE) {
+            e->fate = fate_draw(key, units_of(offset, bytes), &e->draw);
+        }
     }
     e->upto = released;
     e->counted = !qemu_shutdown_requested_get();
@@ -1408,7 +1475,8 @@ static void put_str(QEMUFile *f, const char *p)
  * jitter-ns, eio-read-ppm, eio-write-ppm, eio-flush-ppm, atomic-bytes,
  * undo-max-mib, eio-write-lost-ppm and eio-write-torn-ppm (UINT64_MAX both
  * when the split is not set) as u64 each, next_seq u64, fault_total u64,
- * released u64,
+ * released u64, the fault keys (count u32, then per kind and offset in
+ * ascending order: kind u32, offset u64, request count u64),
  * count u32, then per entry in queue order: seq u64, deadline u64, host ret
  * u32, device path (u32 length and bytes), queue index u32, head u32, in_len
  * u32, status address u64, offset u64, bytes u64, kind u32, fua u8, upto u64,
@@ -1563,6 +1631,28 @@ static GByteArray *crash_bytes(void)
     return b;
 }
 
+/* Caller holds the lock. Writes the fault keys in ascending order. */
+static void fault_keys_save(QEMUFile *f)
+{
+    g_autoptr(GPtrArray) keys = g_ptr_array_new();
+    GHashTableIter it;
+    gpointer k;
+
+    g_hash_table_iter_init(&it, fault_keys);
+    while (g_hash_table_iter_next(&it, &k, NULL)) {
+        g_ptr_array_add(keys, k);
+    }
+    g_ptr_array_sort(keys, fault_key_cmp);
+    qemu_put_be32(f, keys->len);
+    for (guint i = 0; i < keys->len; i++) {
+        FaultKey *p = g_ptr_array_index(keys, i);
+
+        qemu_put_be32(f, p->kind);
+        qemu_put_be64(f, p->offset);
+        qemu_put_be64(f, p->count);
+    }
+}
+
 static bool queue_save(QEMUFile *f, void *pv, size_t size,
                        const VMStateField *field, JSONWriter *vmdesc,
                        Error **errp)
@@ -1597,6 +1687,7 @@ static bool queue_save(QEMUFile *f, void *pv, size_t size,
     qemu_put_be64(f, next_seq);
     qemu_put_be64(f, fault_total);
     qemu_put_be64(f, released);
+    fault_keys_save(f);
     qemu_put_be32(f, n);
     for (GList *l = queue; l && n; l = l->next) {
         if (!save_entry(f, l->data, errp)) {
@@ -1719,6 +1810,39 @@ static bool dirty_load_locked(QEMUFile *f, Error **errp)
     return true;
 }
 
+/*
+ * Caller holds the lock. Replaces the fault keys with those of a snapshot:
+ * in ascending order, each of a kind with a fault rate and a count above 0.
+ */
+static bool fault_keys_load(QEMUFile *f, Error **errp)
+{
+    uint32_t n = qemu_get_be32(f);
+    FaultKey last = { -1, 0, 0 };
+
+    g_hash_table_remove_all(fault_keys);
+    for (uint32_t i = 0; i < n; i++) {
+        FaultKey *k = g_new(FaultKey, 1);
+        uint32_t kind = qemu_get_be32(f);
+        uint64_t offset = qemu_get_be64(f);
+
+        k->kind = kind;
+        k->offset = offset;
+        k->count = qemu_get_be64(f);
+        if (kind > VMS_AIO_FLUSH || !fault_ppm(kind) || offset > INT64_MAX ||
+            !k->count ||
+            (i && fault_key_order(&last, k) >= 0)) {
+            error_setg(errp, "vms: fault key kind=%u offset=%" PRIu64
+                       " count=%" PRIu64 " in snapshot", kind, offset,
+                       k->count);
+            g_free(k);
+            return false;
+        }
+        last = *k;
+        g_hash_table_add(fault_keys, k);
+    }
+    return true;
+}
+
 static bool queue_load(QEMUFile *f, void *pv, size_t size,
                        const VMStateField *field, Error **errp)
 {
@@ -1752,6 +1876,10 @@ static bool queue_load(QEMUFile *f, void *pv, size_t size,
     next_seq = qemu_get_be64(f);
     fault_total = qemu_get_be64(f);
     released = qemu_get_be64(f);
+    if (!fault_keys_load(f, errp)) {
+        qemu_mutex_unlock(&lock);
+        return false;
+    }
     n = qemu_get_be32(f);
     for (unsigned i = 0; i < n; i++) {
         Entry *e = g_new0(Entry, 1);
@@ -1842,8 +1970,8 @@ static const VMStateInfo queue_info = {
 
 static const VMStateDescription vmstate_aio = {
     .name = "vms-aio",
-    .version_id = 7,
-    .minimum_version_id = 7,
+    .version_id = 8,
+    .minimum_version_id = 8,
     .fields = (const VMStateField[]) {
         {
             .name = "queue",
@@ -2047,6 +2175,8 @@ static void model_complete(UserCreatable *uc, Error **errp)
     qemu_mutex_init(&lock);
     table = g_hash_table_new(g_direct_hash, g_direct_equal);
     dirty_count = g_hash_table_new(g_direct_hash, g_direct_equal);
+    fault_keys = g_hash_table_new_full(fault_key_hash, fault_key_equal, g_free,
+                                       NULL);
     strict = o->strict;
     if (o->crash_file && *o->crash_file) {
         crash_file = o->crash_file;

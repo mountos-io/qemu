@@ -1099,8 +1099,12 @@ void vms_aio_submit(void *acb, int64_t offset, int64_t bytes, int kind,
     now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     qemu_mutex_lock(&lock);
     e->seq = next_seq++;
-    /* A kind with no fault rate draws nothing and keeps no count. */
-    if (fault_ppm(kind)) {
+    /*
+     * A kind with no fault rate draws nothing and keeps no count. A request
+     * at a negative offset (the block layer refuses it) draws nothing, so
+     * each saved key has an offset that the load takes.
+     */
+    if (fault_ppm(kind) && offset >= 0) {
         key = fault_key_next(kind, offset);
         e->fault = fault_draw(key, kind);
         if (e->fault && kind == VMS_AIO_WRITE) {

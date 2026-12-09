@@ -4,17 +4,22 @@
  * With the object "-object vms-aio-model,id=<id>,seed=<n>,base-ns=<n>,
  * per-kib-ns=<n>,jitter-ns=<n>[,eio-read-ppm=<n>][,eio-write-ppm=<n>]
  * [,eio-flush-ppm=<n>][,eio-write-lost-ppm=<n>][,eio-write-torn-ppm=<n>]
- * [,atomic-bytes=<n>][,undo-max-mib=<n>][,crash-file=<path>][,trace=<path>]
- * [,strict=on]" present, every request issued
+ * [,atomic-bytes=<n>][,undo-max-mib=<n>][,key-max=<n>][,crash-file=<path>]
+ * [,trace=<path>][,strict=on]" present, every request issued
  * through the block backend completes at a deadline on the virtual clock
- * instead of when the host finishes it. The deadline depends only on the model settings and the request
- * order, so the guest sees the same completion times in every run.
+ * instead of when the host finishes it. The latency of a request depends only
+ * on the model settings, its size and its draw key (below), so the guest sees
+ * the same completion times in every run.
  *
  * Scope: the model keeps only requests of a virtio-blk device in the main
  * AioContext, with request-merging and ioeventfd off, on a split ring without
  * in-order and without SCSI passthrough. Other requests (IDE, SCSI, NVMe, other AioContexts)
  * complete on the upstream path at host time; the trace shows them as "pass".
  * With strict=on, such a request ends QEMU with status VMS_AIO_EXIT_STRICT.
+ * The device id of a kept request is the qdev id of its device (for
+ * virtio-blk-pci, the id of the PCI device). With strict=on, a kept request
+ * of a device without an id ends QEMU with status VMS_AIO_EXIT_STRICT; else
+ * the id is empty, and all devices without an id share their counts.
  * A debug request on a kept backend (HMP qemu-io) is kept too, but a save
  * with such a request kept fails.
  *
@@ -26,16 +31,30 @@
  * kept requests it overlaps, so at a cut each request over a kept write is
  * kept too.
  *
+ * Draw key: a request of a kind with a draw (a fault rate above 0 for the
+ * kind, or jitter-ns above 0) gets a key from its device id, its offset and
+ * n, the count of requests of that device id, kind and offset before it. So
+ * the draws belong to the n-th request of a kind at an offset of a device:
+ * one more request on another device, of another kind or at another offset
+ * does not move them. A flush has offset 0, so the n-th flush of a device
+ * has the key of n. The model keeps one count for each device id, kind and
+ * offset that a request used, in memory and in the snapshot. A request at a
+ * negative offset has n 0 and keeps no count.
+ * The counts are at most key-max (default 1048576, at most 16777216). A
+ * request that needs one more count ends QEMU with status
+ * VMS_AIO_EXIT_STRICT and names the limit, with strict=on or not: past the
+ * limit no draw keeps the rule above, and the run ends at the same request
+ * in each run. A snapshot with more than key-max counts does not load.
+ *
+ * Jitter: a request completes base-ns + per-kib-ns per KiB + a jitter after
+ * its submit (or later, see Overlap). The jitter is a draw below jitter-ns
+ * from the seed, the kind and the draw key, with a salt of its own.
+ *
  * Faults: eio-read-ppm, eio-write-ppm and eio-flush-ppm (0 to 1000000) give
  * the rate of reads, writes and flushes that complete with -EIO. The draw
- * uses the seed, the kind, the request offset and the count of requests of
- * that kind at that offset before it, with a salt that the jitter draw does
- * not use. So a fault belongs to the n-th request of a kind at an offset: one
- * more request of another kind or at another offset does not move it. A
- * flush has offset 0, so the n-th flush has the key of n. The fate of a
- * failed write (below) uses the same key. For each kind with a rate above
- * 0, the model keeps one count for each offset that a request used, in
- * memory and in the snapshot, and all backends share the counts.
+ * uses the seed, the kind and the draw key, with a salt of its own. A request
+ * at a negative offset draws no fault. The fate of a failed write (below)
+ * uses the same key.
  * A failed write has a seeded fate: all its atomic units reach the image
  * (kept), none (lost), or a subset with at least one of each (torn; a write
  * of one unit is kept). eio-write-lost-ppm and eio-write-torn-ppm give the
@@ -84,18 +103,20 @@
  * With strict=on, such a drain that the device did not start (a host
  * blk_drain from a block job or a QMP block command, for example HMP
  * drive_del) ends QEMU with status VMS_AIO_EXIT_STRICT when it finds a kept
- * request. The device marks its own drains (virtio-blk reset and unrealize).
+ * request. The device marks its own drains (virtio-blk reset, unrealize and
+ * the stop of its ioeventfd).
  * A drain of all backends while the VM is stopped releases nothing. A drain of
  * one backend (blk_drain: a device reset or unplug, or blk_remove_bs before
  * the root goes) releases in every run state. A cancel releases the request
  * now; with strict=on it ends QEMU with status VMS_AIO_EXIT_STRICT. The trace
  * marks each release before the deadline with "early=<reason>".
  *
- * Snapshot: section "vms-aio" (version 8) holds the model settings (with the
- * fault rates), next_seq, the fault count, the fault keys, the kept
- * requests with their deadlines and the unflushed writes, so a restored VM
- * completes them at the same virtual times, draws the same faults, and a
- * later cut keeps them. A load under other model settings fails.
+ * Snapshot: section "vms-aio" (version 10) holds the model settings (with the
+ * fault rates), next_seq, the fault count, the draw key counts per device
+ * id, the kept requests with their deadlines and the unflushed writes, so a
+ * restored VM completes them at the same virtual times, draws the same faults
+ * and jitters, and a later cut keeps them. A load under other model settings
+ * fails.
  * In a build with vms-test-hooks, VMS_AIO_SAVE_SKIP set writes no kept
  * requests, VMS_AIO_HOLD_ANY keeps the requests of any device,
  * VMS_AIO_READY_DELAY_MS=<n> marks the host part of each write finished n ms
@@ -198,9 +219,10 @@ void vms_aio_drain(BlockBackend *blk, bool device);
 void vms_aio_forget(BlockBackend *blk);
 
 /*
- * Marks the next blk_drain of blk as a drain by its device (virtio-blk reset
- * and unrealize); NULL, at the end of blk_drain, ends it. The drain of the
- * quiesce inside it is a drain by the device too, and strict=on allows it.
+ * Marks the next blk_drain of blk as a drain by its device (virtio-blk reset,
+ * unrealize and ioeventfd stop); NULL, at the end of blk_drain, ends it. The
+ * drain of the quiesce inside it is a drain by the device too, and strict=on
+ * allows it.
  * The quiesce of a blk_drain without the mark is a host drain: while the VM
  * runs, strict=on ends QEMU when it finds a kept request.
  */

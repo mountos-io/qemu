@@ -18,8 +18,9 @@
  * stays on its period grid, the current count register reads the true count,
  * and the saved APIC state is the upstream state. Only the expire time of the
  * QEMU timer moves. A guest write of the initial count or of the timer LVT
- * between due and the fire replaces the pending fire, as on a host whose
- * timer fires late.
+ * between due and the fire first delivers the pending timer interrupt (with
+ * the old LVT), as the hardware did at due, and then arms the new timer.
+ * This uses only the saved true deadline, so it is the same after a load.
  *
  * Scope: the LAPIC timer of the TCG APIC (one-shot and periodic). TCG has no
  * TSC-deadline mode. The PIT, the HPET, the RTC and the ACPI PM timer do not
@@ -30,10 +31,18 @@
  * fails. The APIC load arms the timer again from the saved true deadline with
  * the same draw.
  *
+ * Reseed: a set of "seed" (qom-set) while the VM is stopped after start
+ * gives the seed of a search branch. Each pending timer then fires at the
+ * draw of the new seed: max(due + J, now). The load check uses the settings
+ * of the command line, so the set comes after the load.
+ *
  * Trace (text, one line per event, at most one object): "arm apic=<id>
  * now=<ns> due=<ns> at=<ns>" for each arm, "fire apic=<id> now=<ns>
- * due=<ns>" for each fire, "load apic=<id> due=<ns> at=<ns>" for each timer
- * armed by a load. The trace ends at the guest shutdown request.
+ * due=<ns>" for each fire, "late apic=<id> now=<ns> due=<ns>" for each
+ * delivery by a guest write, "load ..." (as arm) for each timer armed by a
+ * load, "reseed seed=<n>" for each seed set after start and "seed ..." (as
+ * arm) for each timer armed by it. The trace ends at the guest shutdown
+ * request.
  *
  * jitter-ns 0 or no object: the hooks return the upstream value and do
  * nothing else. The object must be on the command line; its settings cannot
@@ -45,6 +54,8 @@
 #ifndef VMS_TIMER_SIM_H
 #define VMS_TIMER_SIM_H
 
+#include "qemu/timer.h"
+
 #define VMS_TIMER_MAX_JITTER_NS 10000000ULL
 
 /*
@@ -52,6 +63,22 @@
  * deadline due. "load" marks an arm by a snapshot load (trace only).
  */
 int64_t vms_timer_at(uint32_t id, int64_t due, bool load);
+
+/*
+ * True when the LAPIC timer of APIC id with true deadline due (-1: none) is
+ * due and its seeded fire has not come. The caller then delivers it before a
+ * guest write replaces it. Always false with jitter off.
+ */
+bool vms_timer_late(uint32_t id, int64_t due);
+
+/*
+ * Registers the LAPIC timer of APIC id, with its true deadline at *due
+ * (-1: none), for the re-arm after a seed set.
+ */
+void vms_timer_add(QEMUTimer *timer, uint32_t id, const int64_t *due);
+
+/* Removes a timer that vms_timer_add registered. */
+void vms_timer_remove(QEMUTimer *timer);
 
 /* Records the fire of the LAPIC timer of APIC id at its true deadline due. */
 void vms_timer_fire(uint32_t id, int64_t due);

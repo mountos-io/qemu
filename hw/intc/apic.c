@@ -764,6 +764,14 @@ static void apic_timer_update(APICCommonState *s, int64_t current_time)
     }
 }
 
+/* A guest write replaces the timer: deliver a due timer first. */
+static void apic_timer_late(APICCommonState *s)
+{
+    if (vms_timer_late(s->initial_apic_id, s->timer_expiry)) {
+        apic_local_deliver(s, APIC_LVT_TIMER);
+    }
+}
+
 static void apic_timer(void *opaque)
 {
     APICCommonState *s = opaque;
@@ -1008,6 +1016,9 @@ static int apic_register_write(APICCommonState *s, int index, uint64_t val)
     case 0x32 ... 0x37:
         {
             int n = index - 0x32;
+            if (n == APIC_LVT_TIMER) {
+                apic_timer_late(s);
+            }
             s->lvt[n] = val;
             if (n == APIC_LVT_TIMER) {
                 apic_timer_update(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
@@ -1017,6 +1028,7 @@ static int apic_register_write(APICCommonState *s, int index, uint64_t val)
         }
         break;
     case 0x38:
+        apic_timer_late(s);
         s->initial_count = val;
         s->initial_count_load_time = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
         apic_timer_update(s, s->initial_count_load_time);
@@ -1144,6 +1156,7 @@ static void apic_realize(DeviceState *dev, Error **errp)
     s->io_memory.disable_reentrancy_guard = true;
 
     s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, apic_timer, s);
+    vms_timer_add(s->timer, s->initial_apic_id, &s->timer_expiry);
 
     /*
      * The --machine none does not call apic_set_max_apic_id before creating
@@ -1162,6 +1175,7 @@ static void apic_unrealize(DeviceState *dev)
 {
     APICCommonState *s = APIC(dev);
 
+    vms_timer_remove(s->timer);
     timer_free(s->timer);
     local_apics[s->initial_apic_id] = NULL;
 }

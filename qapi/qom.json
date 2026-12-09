@@ -902,6 +902,18 @@
             '*restore': 'bool', '*trace': 'str', '*timeout-ms': 'uint32' } }
 
 ##
+# @VmsTimerModelProperties:
+#
+# Properties for vms-timer-model objects (vms/timer-sim.h).
+#
+# @seed: seed of the timer jitter
+# @jitter-ns: bound of the seeded delay of each LAPIC timer fire
+# @trace: trace file path
+##
+{ 'struct': 'VmsTimerModelProperties',
+  'data': { '*seed': 'uint64', '*jitter-ns': 'uint64', '*trace': 'str' } }
+
+##
 # @VfioUserServerProperties:
 #
 # Properties for x-vfio-user-server objects.
@@ -1367,6 +1379,7 @@
     'tls-cipher-suites',
     'vms-aio-model',
     'vms-net-link',
+    'vms-timer-model',
     { 'name': 'x-remote-object', 'features': [ 'unstable' ] },
     { 'name': 'x-vfio-user-server', 'features': [ 'unstable' ] }
   ] }
@@ -1447,6 +1460,7 @@
       'tls-cipher-suites':          'TlsCredsProperties',
       'vms-aio-model':              'VmsAioModelProperties',
       'vms-net-link':               'VmsNetLinkProperties',
+      'vms-timer-model':            'VmsTimerModelProperties',
       'x-remote-object':            'RemoteObjectProperties',
       'x-vfio-user-server':         'VfioUserServerProperties'
   } }

@@ -18,8 +18,13 @@
 
 #define TIMER_SALT 0x74696d65726a6974ULL
 
-/* Settings of the vms-timer-model object. */
+/*
+ * Settings of the vms-timer-model object. start is the seed at start (the
+ * command line, or the start seed of a loaded snapshot); seed is the seed
+ * in use, which a reseed changes.
+ */
 typedef struct VmsTimerModel {
+    uint64_t start;
     uint64_t seed;
     uint64_t jitter_ns;
 } VmsTimerModel;
@@ -164,25 +169,36 @@ static int timer_pre_save(void *opaque)
     return 0;
 }
 
+/*
+ * A snapshot loads only under its start seed and jitter-ns. Its seed in use
+ * (a branch reseed) then applies, before the APIC load arms its timer.
+ */
 static bool timer_post_load(void *opaque, int version_id, Error **errp)
 {
-    if (wire.seed != model->seed || wire.jitter_ns != model->jitter_ns) {
+    if (wire.start != model->start || wire.jitter_ns != model->jitter_ns) {
         error_setg(errp, "vms: vms-timer-model has seed %" PRIu64 " jitter-ns %"
                    PRIu64 ", the snapshot has seed %" PRIu64 " jitter-ns %"
-                   PRIu64, model->seed, model->jitter_ns, wire.seed,
+                   PRIu64, model->start, model->jitter_ns, wire.start,
                    wire.jitter_ns);
         return false;
     }
+    model->seed = wire.seed;
     return true;
 }
 
+/*
+ * Version 1 has no start seed, so it is refused. The APIC priority and a
+ * registration before the APICs put this section before them in the stream.
+ */
 static const VMStateDescription vmstate_timer = {
     .name = "vms-timer",
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
+    .priority = MIG_PRI_APIC,
     .pre_save = timer_pre_save,
     .post_load_errp = timer_post_load,
     .fields = (const VMStateField[]) {
+        VMSTATE_UINT64(start, VmsTimerModel),
         VMSTATE_UINT64(seed, VmsTimerModel),
         VMSTATE_UINT64(jitter_ns, VmsTimerModel),
         VMSTATE_END_OF_LIST()
@@ -231,8 +247,8 @@ static void prop_set(Object *obj, Visitor *v, const char *name, void *opaque,
 
 /*
  * After start the seed changes only while the VM is stopped and not loading,
- * so the new draws start at a fixed virtual time. The load check of the
- * vms-timer section compares the settings of the command line.
+ * so the new draws start at a fixed virtual time. The start seed does not
+ * change.
  */
 static void seed_set(Object *obj, Visitor *v, const char *name, void *opaque,
                      Error **errp)
@@ -301,6 +317,7 @@ static void model_complete(UserCreatable *uc, Error **errp)
         }
     }
     o->done = true;
+    o->s.start = o->s.seed;
     model = &o->s;
     vmstate_register(NULL, 0, &vmstate_timer, &wire);
     qemu_register_shutdown_notifier(&shutdown_notifier);

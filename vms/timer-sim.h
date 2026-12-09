@@ -27,14 +27,17 @@
  * change.
  *
  * Snapshot: the draw is a pure function, so it has no state. Section
- * "vms-timer" holds seed and jitter-ns, and a load under other settings
- * fails. The APIC load arms the timer again from the saved true deadline with
- * the same draw.
+ * "vms-timer" (version 2) holds the start seed, the seed in use and
+ * jitter-ns. A load fails unless the start seed and jitter-ns are those of
+ * the command line. The seed in use then applies, so a cut taken after a
+ * reseed loads and runs with the seed of its branch. The section loads before
+ * the APICs, and the APIC load arms the timer from the saved true deadline
+ * with the draw of that seed.
  *
  * Reseed: a set of "seed" (qom-set) while the VM is stopped after start
  * gives the seed of a search branch. Each pending timer then fires at the
- * draw of the new seed: max(due + J, now). The load check uses the settings
- * of the command line, so the set comes after the load.
+ * draw of the new seed: max(due + J, now). A set after a load replaces the
+ * loaded seed.
  *
  * Trace (text, one line per event, at most one object): "arm apic=<id>
  * now=<ns> due=<ns> at=<ns>" for each arm, "fire apic=<id> now=<ns>

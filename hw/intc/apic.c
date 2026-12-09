@@ -34,6 +34,7 @@
 #include "exec/cpu-common.h"
 #include "qapi/error.h"
 #include "qom/object.h"
+#include "vms/timer-sim.h"
 
 #define SYNC_FROM_VAPIC                 0x1
 #define SYNC_TO_VAPIC                   0x2
@@ -756,7 +757,8 @@ int apic_accept_pic_intr(APICCommonState *s)
 static void apic_timer_update(APICCommonState *s, int64_t current_time)
 {
     if (apic_next_timer(s, current_time)) {
-        timer_mod(s->timer, s->next_time);
+        timer_mod(s->timer, vms_timer_at(s->initial_apic_id, s->next_time,
+                                         false));
     } else {
         timer_del(s->timer);
     }
@@ -766,6 +768,7 @@ static void apic_timer(void *opaque)
 {
     APICCommonState *s = opaque;
 
+    vms_timer_fire(s->initial_apic_id, s->next_time);
     apic_local_deliver(s, APIC_LVT_TIMER);
     apic_timer_update(s, s->next_time);
 }
@@ -1104,7 +1107,8 @@ static void apic_pre_save(APICCommonState *s)
 static void apic_post_load(APICCommonState *s)
 {
     if (s->timer_expiry != -1) {
-        timer_mod(s->timer, s->timer_expiry);
+        timer_mod(s->timer, vms_timer_at(s->initial_apic_id, s->timer_expiry,
+                                         true));
     } else {
         timer_del(s->timer);
     }

@@ -1,0 +1,249 @@
+/*
+ * Seeded jitter of the guest LAPIC timer. See timer-sim.h.
+ *
+ * This work is licensed under the terms of the GNU GPL, version 2 or later.
+ */
+
+#include "qemu/osdep.h"
+#include "qemu/timer.h"
+#include "qemu/error-report.h"
+#include "qapi/error.h"
+#include "qapi/visitor.h"
+#include "qom/object.h"
+#include "qom/object_interfaces.h"
+#include "hw/core/qdev.h"
+#include "system/runstate.h"
+#include "migration/vmstate.h"
+#include "vms/timer-sim.h"
+
+#define TIMER_SALT 0x74696d65726a6974ULL
+
+/* Settings of the vms-timer-model object. */
+typedef struct VmsTimerModel {
+    uint64_t seed;
+    uint64_t jitter_ns;
+} VmsTimerModel;
+
+/* The object settings; NULL without the object. */
+static VmsTimerModel *model;
+/* The settings in a snapshot: copied at save, compared at load. */
+static VmsTimerModel wire;
+static FILE *trace;
+static bool shut;
+
+static uint64_t mix(uint64_t x)
+{
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+/*
+ * The vCPU thread sets the shutdown request and the main loop clears it
+ * before the notifier sets "shut", each with the BQL held, so no line is
+ * written after the request.
+ */
+static bool trace_on(void)
+{
+    return trace && !shut && !qemu_shutdown_requested_get();
+}
+
+static bool on(void)
+{
+    return model && model->jitter_ns;
+}
+
+int64_t vms_timer_at(uint32_t id, int64_t due, bool load)
+{
+    int64_t now, at;
+    uint64_t j;
+
+    if (!on()) {
+        return due;
+    }
+    j = mix(mix(mix(model->seed + TIMER_SALT) ^ id) ^ (uint64_t)due) %
+        model->jitter_ns;
+    now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    at = MAX(due + (int64_t)j, now);
+    if (trace_on()) {
+        if (load) {
+            fprintf(trace, "load apic=%" PRIu32 " due=%" PRId64 " at=%" PRId64
+                    "\n", id, due, at);
+        } else {
+            fprintf(trace, "arm apic=%" PRIu32 " now=%" PRId64 " due=%" PRId64
+                    " at=%" PRId64 "\n", id, now, due, at);
+        }
+        fflush(trace);
+    }
+    return at;
+}
+
+void vms_timer_fire(uint32_t id, int64_t due)
+{
+    if (!on() || !trace_on()) {
+        return;
+    }
+    fprintf(trace, "fire apic=%" PRIu32 " now=%" PRId64 " due=%" PRId64 "\n",
+            id, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), due);
+    fflush(trace);
+}
+
+static int timer_pre_save(void *opaque)
+{
+    wire = *model;
+    return 0;
+}
+
+static bool timer_post_load(void *opaque, int version_id, Error **errp)
+{
+    if (wire.seed != model->seed || wire.jitter_ns != model->jitter_ns) {
+        error_setg(errp, "vms: vms-timer-model has seed %" PRIu64 " jitter-ns %"
+                   PRIu64 ", the snapshot has seed %" PRIu64 " jitter-ns %"
+                   PRIu64, model->seed, model->jitter_ns, wire.seed,
+                   wire.jitter_ns);
+        return false;
+    }
+    return true;
+}
+
+static const VMStateDescription vmstate_timer = {
+    .name = "vms-timer",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .pre_save = timer_pre_save,
+    .post_load_errp = timer_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT64(seed, VmsTimerModel),
+        VMSTATE_UINT64(jitter_ns, VmsTimerModel),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static void shutdown_notify(Notifier *n, void *data)
+{
+    shut = true;
+}
+
+static Notifier shutdown_notifier = { .notify = shutdown_notify };
+
+#define TYPE_VMS_TIMER_MODEL "vms-timer-model"
+OBJECT_DECLARE_SIMPLE_TYPE(VmsTimerModelObject, VMS_TIMER_MODEL)
+
+struct VmsTimerModelObject {
+    Object parent_obj;
+    VmsTimerModel s;
+    char *trace;
+    bool done;
+};
+
+/* The opaque of a number property is its offset in VmsTimerModel. */
+static void prop_get(Object *obj, Visitor *v, const char *name, void *opaque,
+                     Error **errp)
+{
+    uint64_t *p = (void *)((char *)&VMS_TIMER_MODEL(obj)->s +
+                           (uintptr_t)opaque);
+
+    visit_type_uint64(v, name, p, errp);
+}
+
+static void prop_set(Object *obj, Visitor *v, const char *name, void *opaque,
+                     Error **errp)
+{
+    VmsTimerModelObject *o = VMS_TIMER_MODEL(obj);
+    uint64_t *p = (void *)((char *)&o->s + (uintptr_t)opaque);
+
+    if (o->done) {
+        error_setg(errp, "vms: %s is fixed after start", name);
+        return;
+    }
+    visit_type_uint64(v, name, p, errp);
+}
+
+static char *trace_get(Object *obj, Error **errp)
+{
+    return g_strdup(VMS_TIMER_MODEL(obj)->trace);
+}
+
+static void trace_set(Object *obj, const char *value, Error **errp)
+{
+    VmsTimerModelObject *o = VMS_TIMER_MODEL(obj);
+
+    if (o->done) {
+        error_setg(errp, "vms: trace is fixed after start");
+        return;
+    }
+    g_free(o->trace);
+    o->trace = g_strdup(value);
+}
+
+/*
+ * The section must exist before an incoming snapshot loads, so it is
+ * registered here, before the devices.
+ */
+static void model_complete(UserCreatable *uc, Error **errp)
+{
+    VmsTimerModelObject *o = VMS_TIMER_MODEL(uc);
+
+    if (model) {
+        error_setg(errp, "vms: only one vms-timer-model is allowed");
+        return;
+    }
+    if (phase_check(PHASE_MACHINE_READY)) {
+        error_setg(errp, "vms: vms-timer-model must be on the command line");
+        return;
+    }
+    if (o->s.jitter_ns > VMS_TIMER_MAX_JITTER_NS) {
+        error_setg(errp, "vms: vms-timer-model jitter-ns must be at most %llu",
+                   VMS_TIMER_MAX_JITTER_NS);
+        return;
+    }
+    if (o->trace && *o->trace) {
+        trace = fopen(o->trace, "w");
+        if (!trace) {
+            error_setg_errno(errp, errno, "vms: open timer trace '%s'",
+                             o->trace);
+            return;
+        }
+    }
+    o->done = true;
+    model = &o->s;
+    vmstate_register(NULL, 0, &vmstate_timer, &wire);
+    qemu_register_shutdown_notifier(&shutdown_notifier);
+}
+
+static bool model_prepare_delete(UserCreatable *uc, Error **errp)
+{
+    error_setg(errp, "vms: vms-timer-model cannot be deleted");
+    return false;
+}
+
+static void model_class_init(ObjectClass *oc, const void *data)
+{
+    UserCreatableClass *ucc = USER_CREATABLE_CLASS(oc);
+
+    ucc->complete = model_complete;
+    ucc->prepare_delete = model_prepare_delete;
+    object_class_property_add(oc, "seed", "uint64", prop_get, prop_set, NULL,
+                              (void *)offsetof(VmsTimerModel, seed));
+    object_class_property_add(oc, "jitter-ns", "uint64", prop_get, prop_set,
+                              NULL, (void *)offsetof(VmsTimerModel, jitter_ns));
+    object_class_property_add_str(oc, "trace", trace_get, trace_set);
+}
+
+static const TypeInfo model_info = {
+    .name = TYPE_VMS_TIMER_MODEL,
+    .parent = TYPE_OBJECT,
+    .instance_size = sizeof(VmsTimerModelObject),
+    .class_init = model_class_init,
+    .interfaces = (const InterfaceInfo[]) {
+        { TYPE_USER_CREATABLE },
+        { }
+    },
+};
+
+static void register_types(void)
+{
+    type_register_static(&model_info);
+}
+type_init(register_types);

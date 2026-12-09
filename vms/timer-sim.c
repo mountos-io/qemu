@@ -24,10 +24,18 @@ typedef struct VmsTimerModel {
     uint64_t jitter_ns;
 } VmsTimerModel;
 
+/* A registered LAPIC timer: its QEMU timer, APIC id and true deadline. */
+typedef struct VmsTimerRef {
+    QEMUTimer *timer;
+    uint32_t id;
+    const int64_t *due;
+} VmsTimerRef;
+
 /* The object settings; NULL without the object. */
 static VmsTimerModel *model;
 /* The settings in a snapshot: copied at save, compared at load. */
 static VmsTimerModel wire;
+static GSList *refs;
 static FILE *trace;
 static bool shut;
 
@@ -54,29 +62,90 @@ static bool on(void)
     return model && model->jitter_ns;
 }
 
-int64_t vms_timer_at(uint32_t id, int64_t due, bool load)
+/* The seeded fire time of the timer with true deadline due. */
+static int64_t fire_at(uint32_t id, int64_t due, const char *kind)
 {
     int64_t now, at;
     uint64_t j;
 
-    if (!on()) {
-        return due;
-    }
     j = mix(mix(mix(model->seed + TIMER_SALT) ^ id) ^ (uint64_t)due) %
         model->jitter_ns;
     now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     at = MAX(due + (int64_t)j, now);
     if (trace_on()) {
-        if (load) {
-            fprintf(trace, "load apic=%" PRIu32 " due=%" PRId64 " at=%" PRId64
-                    "\n", id, due, at);
-        } else {
-            fprintf(trace, "arm apic=%" PRIu32 " now=%" PRId64 " due=%" PRId64
-                    " at=%" PRId64 "\n", id, now, due, at);
-        }
+        fprintf(trace, "%s apic=%" PRIu32 " now=%" PRId64 " due=%" PRId64
+                " at=%" PRId64 "\n", kind, id, now, due, at);
         fflush(trace);
     }
     return at;
+}
+
+int64_t vms_timer_at(uint32_t id, int64_t due, bool load)
+{
+    if (!on()) {
+        return due;
+    }
+    return fire_at(id, due, load ? "load" : "arm");
+}
+
+bool vms_timer_late(uint32_t id, int64_t due)
+{
+    int64_t now;
+
+    if (!on() || due == -1) {
+        return false;
+    }
+    now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    if (due > now) {
+        return false;
+    }
+    if (trace_on()) {
+        fprintf(trace, "late apic=%" PRIu32 " now=%" PRId64 " due=%" PRId64
+                "\n", id, now, due);
+        fflush(trace);
+    }
+    return true;
+}
+
+void vms_timer_add(QEMUTimer *timer, uint32_t id, const int64_t *due)
+{
+    VmsTimerRef *r = g_new(VmsTimerRef, 1);
+
+    *r = (VmsTimerRef) { .timer = timer, .id = id, .due = due };
+    refs = g_slist_append(refs, r);
+}
+
+void vms_timer_remove(QEMUTimer *timer)
+{
+    for (GSList *l = refs; l; l = l->next) {
+        VmsTimerRef *r = l->data;
+
+        if (r->timer == timer) {
+            refs = g_slist_delete_link(refs, l);
+            g_free(r);
+            return;
+        }
+    }
+}
+
+/* Sets the seed and moves each pending fire to its draw under that seed. */
+static void reseed(uint64_t seed)
+{
+    model->seed = seed;
+    if (!on()) {
+        return;
+    }
+    if (trace_on()) {
+        fprintf(trace, "reseed seed=%" PRIu64 "\n", seed);
+        fflush(trace);
+    }
+    for (GSList *l = refs; l; l = l->next) {
+        VmsTimerRef *r = l->data;
+
+        if (*r->due != -1) {
+            timer_mod(r->timer, fire_at(r->id, *r->due, "seed"));
+        }
+    }
 }
 
 void vms_timer_fire(uint32_t id, int64_t due)
@@ -160,6 +229,31 @@ static void prop_set(Object *obj, Visitor *v, const char *name, void *opaque,
     visit_type_uint64(v, name, p, errp);
 }
 
+/*
+ * After start the seed changes only while the VM is stopped and not loading,
+ * so the new draws start at a fixed virtual time. The load check of the
+ * vms-timer section compares the settings of the command line.
+ */
+static void seed_set(Object *obj, Visitor *v, const char *name, void *opaque,
+                     Error **errp)
+{
+    VmsTimerModelObject *o = VMS_TIMER_MODEL(obj);
+    uint64_t seed;
+
+    if (!visit_type_uint64(v, name, &seed, errp)) {
+        return;
+    }
+    if (!o->done) {
+        o->s.seed = seed;
+        return;
+    }
+    if (runstate_is_running() || runstate_check(RUN_STATE_INMIGRATE)) {
+        error_setg(errp, "vms: seed changes only while the VM is stopped");
+        return;
+    }
+    reseed(seed);
+}
+
 static char *trace_get(Object *obj, Error **errp)
 {
     return g_strdup(VMS_TIMER_MODEL(obj)->trace);
@@ -224,7 +318,7 @@ static void model_class_init(ObjectClass *oc, const void *data)
 
     ucc->complete = model_complete;
     ucc->prepare_delete = model_prepare_delete;
-    object_class_property_add(oc, "seed", "uint64", prop_get, prop_set, NULL,
+    object_class_property_add(oc, "seed", "uint64", prop_get, seed_set, NULL,
                               (void *)offsetof(VmsTimerModel, seed));
     object_class_property_add(oc, "jitter-ns", "uint64", prop_get, prop_set,
                               NULL, (void *)offsetof(VmsTimerModel, jitter_ns));

@@ -42,10 +42,11 @@
  * Trace (text, one line per event, at most one object): "arm apic=<id>
  * now=<ns> due=<ns> at=<ns>" for each arm, "fire apic=<id> now=<ns>
  * due=<ns>" for each fire, "late apic=<id> now=<ns> due=<ns>" for each
- * delivery by a guest write, "load ..." (as arm) for each timer armed by a
- * load, "reseed seed=<n>" for each seed set after start and "seed ..." (as
- * arm) for each timer armed by it. The trace ends at the guest shutdown
- * request.
+ * delivery by a guest write, "del apic=<id>" for each delete of a pending
+ * timer by a guest write (no clock read), "load ..." (as arm) for each timer
+ * armed by a load, "reseed seed=<n>" for each seed set after start and
+ * "seed ..." (as arm) for each timer armed by it. The trace ends at the guest
+ * shutdown request.
  *
  * jitter-ns 0 or no object: the hooks return the upstream value and do
  * nothing else. The object must be on the command line; its settings cannot
@@ -85,5 +86,11 @@ void vms_timer_remove(QEMUTimer *timer);
 
 /* Records the fire of the LAPIC timer of APIC id at its true deadline due. */
 void vms_timer_fire(uint32_t id, int64_t due);
+
+/*
+ * Records the delete of the LAPIC timer of APIC id before the caller deletes
+ * timer. Writes a line only when timer is pending.
+ */
+void vms_timer_del(QEMUTimer *timer, uint32_t id);
 
 #endif

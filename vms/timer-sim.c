@@ -163,6 +163,16 @@ void vms_timer_fire(uint32_t id, int64_t due)
     fflush(trace);
 }
 
+/* Reads no clock, so it is safe in each context of a timer delete. */
+void vms_timer_del(QEMUTimer *timer, uint32_t id)
+{
+    if (!on() || !trace_on() || !timer_pending(timer)) {
+        return;
+    }
+    fprintf(trace, "del apic=%" PRIu32 "\n", id);
+    fflush(trace);
+}
+
 static int timer_pre_save(void *opaque)
 {
     wire = *model;

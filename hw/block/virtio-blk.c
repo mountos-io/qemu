@@ -1238,7 +1238,8 @@ static void virtio_blk_update_config(VirtIODevice *vdev, uint8_t *config)
         blkcfg.write_zeroes_may_unmap = 1;
         virtio_stl_p(vdev, &blkcfg.max_write_zeroes_seg, 1);
     }
-    if (bs->bl.zoned != BLK_Z_NONE) {
+    /* drive_del leaves s->blk with no medium (bs NULL): report no zones. */
+    if (bs && bs->bl.zoned != BLK_Z_NONE) {
         switch (bs->bl.zoned) {
         case BLK_Z_HM:
             blkcfg.zoned.model = VIRTIO_BLK_Z_HM;

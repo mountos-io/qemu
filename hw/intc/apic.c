@@ -760,6 +760,7 @@ static void apic_timer_update(APICCommonState *s, int64_t current_time)
         timer_mod(s->timer, vms_timer_at(s->initial_apic_id, s->next_time,
                                          false));
     } else {
+        vms_timer_del(s->timer, s->initial_apic_id);
         timer_del(s->timer);
     }
 }

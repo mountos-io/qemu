@@ -65,7 +65,10 @@
  * disk start. The trace marks
  * each failed request with "fault=eio" on its submit line, the fate of a
  * failed write, and the kind (VMS_AIO_READ, VMS_AIO_WRITE, VMS_AIO_FLUSH or
- * VMS_AIO_OTHER) at the end of that line.
+ * VMS_AIO_OTHER) at the end of that line. Each write also has a line
+ * "write seq=<n> offset=<n> fua=<0|1>" right after its submit line, with
+ * " draw=<n>" (the fate draw of torn_keeps) when the write failed, so a
+ * persistence oracle can replay the writes from the trace alone.
  *
  * Host errors: a request that the host fails (a full host disk, a host EIO)
  * does not replay, also when the model drew a fault for it. With strict=on

@@ -1354,6 +1354,14 @@ void vms_aio_submit(void *acb, int64_t offset, int64_t bytes, int kind,
                 e->fault && kind == VMS_AIO_WRITE ? " fate=" : "",
                 e->fault && kind == VMS_AIO_WRITE ? fate_names[e->fate] : "",
                 kind);
+        if (kind == VMS_AIO_WRITE) {
+            fprintf(trace, "write seq=%" PRIu64 " offset=%" PRId64 " fua=%d",
+                    e->seq, offset, e->fua);
+            if (e->fault) {
+                fprintf(trace, " draw=%" PRIu64, e->draw);
+            }
+            fputc('\n', trace);
+        }
         fflush(trace);
     }
     g_hash_table_insert(table, acb, e);

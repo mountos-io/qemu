@@ -1157,7 +1157,8 @@ static void apic_realize(DeviceState *dev, Error **errp)
     s->io_memory.disable_reentrancy_guard = true;
 
     s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, apic_timer, s);
-    vms_timer_add(s->timer, s->initial_apic_id, &s->timer_expiry);
+    vms_timer_add(s->timer, s->initial_apic_id, &s->timer_expiry,
+                  &s->lvt[APIC_LVT_TIMER], &s->initial_count, &s->count_shift);
 
     /*
      * The --machine none does not call apic_set_max_apic_id before creating

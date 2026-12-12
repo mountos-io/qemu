@@ -9,9 +9,17 @@
  * search with other seeds then sees other orders of the timer interrupts and
  * the guest work.
  *
- * Draw key: J = mix(mix(mix(seed + salt) ^ APIC id) ^ due) % jitter-ns. It
- * uses no host time and no count, so the same seed gives the same fire times
- * in each run, and a re-arm of the same deadline fires at the same time.
+ * Draw key: J = mix(mix(mix(seed + salt) ^ APIC id) ^ due) % B. It uses no
+ * host time and no count, so the same seed gives the same fire times in each
+ * run, and a re-arm of the same deadline fires at the same time. A one-shot
+ * timer has B = jitter-ns. A periodic timer of period P = (initial count + 1)
+ * << count shift has B = min(jitter-ns, P / 2), and J = 0 when B is 0. The
+ * fire then comes before the next deadline (due + P), so its re-arm is never
+ * at now and gives no catch-up fire, and two fires are more than P / 2
+ * apart: at least P - B + 1. The draw reads P from the APIC registers, also
+ * at a load and a reseed. A guest write of the divide configuration while a
+ * periodic timer is pending changes P without a re-arm, so a cut in that
+ * window can give a load draw that the continued run did not use.
  *
  * Rules: a timer never fires before its deadline or before its arm time. The
  * APIC keeps the true deadline (next_time, timer_expiry), so a periodic timer
@@ -30,9 +38,10 @@
  * "vms-timer" (version 2) holds the start seed, the seed in use and
  * jitter-ns. A load fails unless the start seed and jitter-ns are those of
  * the command line. The seed in use then applies, so a cut taken after a
- * reseed loads and runs with the seed of its branch. The section loads before
- * the APICs, and the APIC load arms the timer from the saved true deadline
- * with the draw of that seed.
+ * reseed loads and runs with the seed of its branch. The section priority is
+ * above the APIC priority, so the section loads before the APICs in each
+ * registration order, and the APIC load arms the timer from the saved true
+ * deadline with the draw of that seed.
  *
  * Reseed: a set of "seed" (qom-set) while the VM is stopped after start
  * gives the seed of a search branch. Each pending timer then fires at the
@@ -40,7 +49,8 @@
  * loaded seed.
  *
  * Trace (text, one line per event, at most one object): "arm apic=<id>
- * now=<ns> due=<ns> at=<ns>" for each arm, "fire apic=<id> now=<ns>
+ * now=<ns> due=<ns> at=<ns>" for each arm, with " per=<P>" at the end for
+ * a periodic timer, "fire apic=<id> now=<ns>
  * due=<ns>" for each fire, "late apic=<id> now=<ns> due=<ns>" for each
  * delivery by a guest write, "del apic=<id>" for each delete of a pending
  * timer by a guest write (no clock read), "load ..." (as arm) for each timer
@@ -77,9 +87,12 @@ bool vms_timer_late(uint32_t id, int64_t due);
 
 /*
  * Registers the LAPIC timer of APIC id, with its true deadline at *due
- * (-1: none), for the re-arm after a seed set.
+ * (-1: none), for the re-arm after a seed set. lvt, count and shift are the
+ * LVT timer, initial count and count shift registers that give the period.
  */
-void vms_timer_add(QEMUTimer *timer, uint32_t id, const int64_t *due);
+void vms_timer_add(QEMUTimer *timer, uint32_t id, const int64_t *due,
+                   const uint32_t *lvt, const uint32_t *count,
+                   const int *shift);
 
 /* Removes a timer that vms_timer_add registered. */
 void vms_timer_remove(QEMUTimer *timer);
@@ -92,5 +105,11 @@ void vms_timer_fire(uint32_t id, int64_t due);
  * timer. Writes a line only when timer is pending.
  */
 void vms_timer_del(QEMUTimer *timer, uint32_t id);
+
+/*
+ * The LAPIC timer arms by the guest that the model moved since QEMU started.
+ * Load and reseed arms do not count. Always 0 with jitter off.
+ */
+uint64_t vms_timer_arms(void);
 
 #endif

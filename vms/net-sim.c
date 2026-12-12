@@ -22,6 +22,7 @@
 #include "vms/aio-sim.h"
 #include "vms/icount-sim.h"
 #include "vms/net-sim.h"
+#include "vms/timer-sim.h"
 
 enum {
     MSG_HELLO = 1,
@@ -31,7 +32,7 @@ enum {
     MSG_SNAP = 5,
     MSG_SNAPPED = 6,
     MSG_RESTORE = 7,
-    VERSION = 4,
+    VERSION = 5,
     HELLO_RESTORE = 1,
     /* Waits that need no running slice: the first GO, RESTORE, a GO at resume. */
     START_WAIT_MS = 600 * 1000,
@@ -472,6 +473,7 @@ static void send_slice(int64_t at, uint8_t type)
     put32(msg, tx_count);
     put64(msg, tx_dropped);
     put64(msg, vms_aio_faults(at));
+    put64(msg, vms_timer_arms());
     g_byte_array_append(msg, tx_buf->data, tx_buf->len);
     send_msg(msg, type);
     g_byte_array_set_size(tx_buf, 0);

@@ -17,6 +17,8 @@
 #include "vms/timer-sim.h"
 
 #define TIMER_SALT 0x74696d65726a6974ULL
+/* LVT timer mode bit 17: periodic (Intel SDM, local APIC timer). */
+#define LVT_PERIODIC (1U << 17)
 
 /*
  * Settings of the vms-timer-model object. start is the seed at start (the
@@ -29,11 +31,17 @@ typedef struct VmsTimerModel {
     uint64_t jitter_ns;
 } VmsTimerModel;
 
-/* A registered LAPIC timer: its QEMU timer, APIC id and true deadline. */
+/*
+ * A registered LAPIC timer: its QEMU timer, APIC id, true deadline and the
+ * registers that give its period.
+ */
 typedef struct VmsTimerRef {
     QEMUTimer *timer;
     uint32_t id;
     const int64_t *due;
+    const uint32_t *lvt;
+    const uint32_t *count;
+    const int *shift;
 } VmsTimerRef;
 
 /* The object settings; NULL without the object. */
@@ -43,6 +51,7 @@ static VmsTimerModel wire;
 static GSList *refs;
 static FILE *trace;
 static bool shut;
+static uint64_t arms;
 
 static uint64_t mix(uint64_t x)
 {
@@ -67,19 +76,48 @@ static bool on(void)
     return model && model->jitter_ns;
 }
 
-/* The seeded fire time of the timer with true deadline due. */
-static int64_t fire_at(uint32_t id, int64_t due, const char *kind)
+/* The period of the timer of r in ns, or 0 when it is one-shot. */
+static uint64_t period(const VmsTimerRef *r)
 {
-    int64_t now, at;
-    uint64_t j;
+    if (!r || !(*r->lvt & LVT_PERIODIC)) {
+        return 0;
+    }
+    return ((uint64_t)*r->count + 1) << *r->shift;
+}
 
-    j = mix(mix(mix(model->seed + TIMER_SALT) ^ id) ^ (uint64_t)due) %
-        model->jitter_ns;
+static VmsTimerRef *ref_of(uint32_t id)
+{
+    for (GSList *l = refs; l; l = l->next) {
+        VmsTimerRef *r = l->data;
+
+        if (r->id == id) {
+            return r;
+        }
+    }
+    return NULL;
+}
+
+/* The seeded fire time of the timer of r with true deadline due. */
+static int64_t fire_at(const VmsTimerRef *r, uint32_t id, int64_t due,
+                       const char *kind)
+{
+    uint64_t p = period(r);
+    uint64_t b = p ? MIN(model->jitter_ns, p / 2) : model->jitter_ns;
+    int64_t now, at;
+    uint64_t j = 0;
+
+    if (b) {
+        j = mix(mix(mix(model->seed + TIMER_SALT) ^ id) ^ (uint64_t)due) % b;
+    }
     now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     at = MAX(due + (int64_t)j, now);
     if (trace_on()) {
         fprintf(trace, "%s apic=%" PRIu32 " now=%" PRId64 " due=%" PRId64
-                " at=%" PRId64 "\n", kind, id, now, due, at);
+                " at=%" PRId64, kind, id, now, due, at);
+        if (p) {
+            fprintf(trace, " per=%" PRIu64, p);
+        }
+        fputc('\n', trace);
         fflush(trace);
     }
     return at;
@@ -90,7 +128,15 @@ int64_t vms_timer_at(uint32_t id, int64_t due, bool load)
     if (!on()) {
         return due;
     }
-    return fire_at(id, due, load ? "load" : "arm");
+    if (!load) {
+        arms++;
+    }
+    return fire_at(ref_of(id), id, due, load ? "load" : "arm");
+}
+
+uint64_t vms_timer_arms(void)
+{
+    return arms;
 }
 
 bool vms_timer_late(uint32_t id, int64_t due)
@@ -112,11 +158,14 @@ bool vms_timer_late(uint32_t id, int64_t due)
     return true;
 }
 
-void vms_timer_add(QEMUTimer *timer, uint32_t id, const int64_t *due)
+void vms_timer_add(QEMUTimer *timer, uint32_t id, const int64_t *due,
+                   const uint32_t *lvt, const uint32_t *count,
+                   const int *shift)
 {
     VmsTimerRef *r = g_new(VmsTimerRef, 1);
 
-    *r = (VmsTimerRef) { .timer = timer, .id = id, .due = due };
+    *r = (VmsTimerRef) { .timer = timer, .id = id, .due = due, .lvt = lvt,
+                         .count = count, .shift = shift };
     refs = g_slist_append(refs, r);
 }
 
@@ -148,7 +197,7 @@ static void reseed(uint64_t seed)
         VmsTimerRef *r = l->data;
 
         if (*r->due != -1) {
-            timer_mod(r->timer, fire_at(r->id, *r->due, "seed"));
+            timer_mod(r->timer, fire_at(r, r->id, *r->due, "seed"));
         }
     }
 }
@@ -197,14 +246,16 @@ static bool timer_post_load(void *opaque, int version_id, Error **errp)
 }
 
 /*
- * Version 1 has no start seed, so it is refused. The APIC priority and a
- * registration before the APICs put this section before them in the stream.
+ * Version 1 has no start seed, so it is refused. A priority above the APIC
+ * priority puts this section before the APICs in the stream, so the APIC
+ * load draws with the loaded seed.
  */
+QEMU_BUILD_BUG_ON(MIG_PRI_APIC + 1 > MIG_PRI_MAX);
 static const VMStateDescription vmstate_timer = {
     .name = "vms-timer",
     .version_id = 2,
     .minimum_version_id = 2,
-    .priority = MIG_PRI_APIC,
+    .priority = MIG_PRI_APIC + 1,
     .pre_save = timer_pre_save,
     .post_load_errp = timer_post_load,
     .fields = (const VMStateField[]) {

@@ -69,10 +69,10 @@
  *
  * Host errors: a request that the host fails (a full host disk, a host EIO)
  * does not replay, also when the model drew a fault for it. With strict=on
- * it ends QEMU with status VMS_AIO_EXIT_HOST_IO. With strict=off, a request
- * with no model fault gets a "host-error" line in the trace and the guest
- * sees the host error; a request with a model fault gives the guest the
- * drawn EIO and no line. A lost write does not reach the host, so it gets no
+ * it ends QEMU with status VMS_AIO_EXIT_HOST_IO. With strict=off, the request
+ * gets a "host-error" line in the trace at its release, also after a
+ * snapshot load. The guest sees the host error, or the drawn EIO when the
+ * model drew a fault. A lost write does not reach the host, so it gets no
  * host error. A failed undo read (below) also ends QEMU with status
  * VMS_AIO_EXIT_HOST_IO.
  *
@@ -119,7 +119,7 @@
  * now; with strict=on it ends QEMU with status VMS_AIO_EXIT_STRICT. The trace
  * marks each release before the deadline with "early=<reason>".
  *
- * Snapshot: section "vms-aio" (version 10) holds the model settings (with the
+ * Snapshot: section "vms-aio" (version 12) holds the model settings (with the
  * fault rates), next_seq, the fault count, the draw key counts per device
  * id, the kept requests with their deadlines and the unflushed writes, so a
  * restored VM completes them at the same virtual times, draws the same faults

@@ -66,7 +66,10 @@ typedef struct Entry {
     BlockBackend *blk;
     void (*cb)(void *opaque, int ret);
     void *opaque;
+    /* The result that the guest gets: -EIO for a drawn fault, else host_ret. */
     int ret;
+    /* The host result, also when the model drew a fault. */
+    int host_ret;
     int64_t deadline;
     uint64_t seq;
     int64_t offset;
@@ -987,9 +990,9 @@ static void finish(Entry *e, const char *why)
         }
         fputc('\n', trace);
         /* At the release, not at the host completion: a virtual time. */
-        if (e->ret < 0 && !e->fault) {
+        if (e->host_ret < 0) {
             fprintf(trace, "host-error seq=%" PRIu64 " kind=%d ret=%d\n",
-                    e->seq, e->kind, e->ret);
+                    e->seq, e->kind, e->host_ret);
         }
         fflush(trace);
     }
@@ -1404,10 +1407,12 @@ bool vms_aio_hold(void *acb, int ret)
         qemu_mutex_unlock(&lock);
         return false;
     }
+    e->host_ret = ret;
     e->ret = e->fault ? -EIO : ret;
     /*
      * ret is the host result, apart from the drawn fault: a host error does
-     * not replay, also when the model drew a fault for this request.
+     * not replay, also when the model drew a fault for this request. With
+     * strict=off, the release traces it from host_ret.
      */
     if (ret < 0 && strict) {
         qemu_mutex_unlock(&lock);
@@ -1649,12 +1654,13 @@ static void put_str(QEMUFile *f, const char *p)
  * released u64, the fault keys (count u32, then per device id, kind and offset
  * in ascending order: device id (u32 length and bytes), kind u32, offset u64,
  * request count u64), count u32, then per entry in queue order: seq u64,
- * deadline u64, host ret u32, device path (u32 length and bytes), queue index
- * u32, head u32, in_len u32, status address u64, offset u64, bytes u64, kind
- * u32, fua u8, upto u64, fault u8 (1 only for a fault in fault_total), ignored
- * u8 (the error policy ignores ret, so the guest sees success), fate u8
- * (FATE_*: what the host part wrote) and its draw u64, undo length u64 (0 or
- * bytes) and the undo bytes. Then the unflushed writes: count u32, per
+ * deadline u64, ret u32 (the guest result), device path (u32 length and
+ * bytes), queue index u32, head u32, in_len u32, status address u64, offset
+ * u64, bytes u64, kind u32, fua u8, upto u64, fault u8 (1 only for a fault in
+ * fault_total), ignored u8 (the error policy ignores ret, so the guest sees
+ * success), fate u8 (FATE_*: what the host part wrote) and its draw u64, host
+ * ret u32 (the host result), undo length u64 (0 or bytes) and the undo
+ * bytes. Then the unflushed writes: count u32, per
  * write device path, seq u64, rel u64, offset u64, bytes u64, durable u8, stuck
  * u8 and the undo bytes. A load counts each restored fault: the saved
  * fault_total holds it.
@@ -1747,6 +1753,7 @@ static bool save_entry(QEMUFile *f, Entry *e, Error **errp)
     qemu_put_byte(f, ignored);
     qemu_put_byte(f, e->fate);
     qemu_put_be64(f, e->draw);
+    qemu_put_be32(f, e->host_ret);
     qemu_put_be64(f, e->undo ? e->bytes : 0);
     if (e->undo) {
         qemu_put_buffer(f, e->undo, e->bytes);
@@ -2112,6 +2119,7 @@ static bool queue_load(QEMUFile *f, void *pv, size_t size,
         e->ignored = qemu_get_byte(f);
         e->fate = qemu_get_byte(f);
         e->draw = qemu_get_be64(f);
+        e->host_ret = (int32_t)qemu_get_be32(f);
         e->counted = true;
         undo = qemu_get_be64(f);
         /* Only a write has a fate other than kept; torn needs two units. */
@@ -2124,6 +2132,12 @@ static bool queue_load(QEMUFile *f, void *pv, size_t size,
             error_setg(errp, "vms: request seq=%" PRIu64 " at %" PRIu64
                        " of %" PRIu64 " bytes, undo %" PRIu64 " in snapshot",
                        e->seq, offset, bytes, undo);
+            goto fail;
+        }
+        /* ret is -EIO (a drawn fault) or the host result. */
+        if (e->host_ret > 0 || (e->ret != e->host_ret && e->ret != -EIO)) {
+            error_setg(errp, "vms: request seq=%" PRIu64 " with ret %d and "
+                       "host ret %d in snapshot", e->seq, e->ret, e->host_ret);
             goto fail;
         }
         e->offset = offset;
@@ -2175,8 +2189,8 @@ static const VMStateInfo queue_info = {
 
 static const VMStateDescription vmstate_aio = {
     .name = "vms-aio",
-    .version_id = 11,
-    .minimum_version_id = 11,
+    .version_id = 12,
+    .minimum_version_id = 12,
     .fields = (const VMStateField[]) {
         {
             .name = "queue",

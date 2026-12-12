@@ -23,12 +23,14 @@
 /*
  * Settings of the vms-timer-model object. start is the seed at start (the
  * command line, or the start seed of a loaded snapshot); seed is the seed
- * in use, which a reseed changes.
+ * in use, which a reseed changes. arms counts the guest arms since the start
+ * of the run; a load sets it from the snapshot and a reseed keeps it.
  */
 typedef struct VmsTimerModel {
     uint64_t start;
     uint64_t seed;
     uint64_t jitter_ns;
+    uint64_t arms;
 } VmsTimerModel;
 
 /*
@@ -51,7 +53,6 @@ static VmsTimerModel wire;
 static GSList *refs;
 static FILE *trace;
 static bool shut;
-static uint64_t arms;
 
 static uint64_t mix(uint64_t x)
 {
@@ -129,14 +130,14 @@ int64_t vms_timer_at(uint32_t id, int64_t due, bool load)
         return due;
     }
     if (!load) {
-        arms++;
+        model->arms++;
     }
     return fire_at(ref_of(id), id, due, load ? "load" : "arm");
 }
 
 uint64_t vms_timer_arms(void)
 {
-    return arms;
+    return model ? model->arms : 0;
 }
 
 bool vms_timer_late(uint32_t id, int64_t due)
@@ -242,20 +243,21 @@ static bool timer_post_load(void *opaque, int version_id, Error **errp)
         return false;
     }
     model->seed = wire.seed;
+    model->arms = wire.arms;
     return true;
 }
 
 /*
- * Version 1 has no start seed, so it is refused. A priority above the APIC
- * priority puts this section before the APICs in the stream, so the APIC
- * load draws with the loaded seed. MIG_PRI_APIC + 1 is the GICv3 ITS
+ * Versions 1 (no start seed) and 2 (no arm count) are refused. A priority
+ * above the APIC priority puts this section before the APICs in the stream,
+ * so the APIC load draws with the loaded seed. MIG_PRI_APIC + 1 is the GICv3 ITS
  * priority, which no x86 device uses.
  */
 QEMU_BUILD_BUG_ON(MIG_PRI_APIC + 1 > MIG_PRI_MAX);
 static const VMStateDescription vmstate_timer = {
     .name = "vms-timer",
-    .version_id = 2,
-    .minimum_version_id = 2,
+    .version_id = 3,
+    .minimum_version_id = 3,
     .priority = MIG_PRI_APIC + 1,
     .pre_save = timer_pre_save,
     .post_load_errp = timer_post_load,
@@ -263,6 +265,7 @@ static const VMStateDescription vmstate_timer = {
         VMSTATE_UINT64(start, VmsTimerModel),
         VMSTATE_UINT64(seed, VmsTimerModel),
         VMSTATE_UINT64(jitter_ns, VmsTimerModel),
+        VMSTATE_UINT64(arms, VmsTimerModel),
         VMSTATE_END_OF_LIST()
     },
 };

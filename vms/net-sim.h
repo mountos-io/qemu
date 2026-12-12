@@ -40,8 +40,9 @@
  *     over 64 KiB, over 4096 frames or 16 MiB in a slice) since the start.
  *     blk_faults counts the block requests with a fault that completed at or
  *     before at_ns since the start (vms_aio_faults). timer_arms counts the
- *     LAPIC timer arms by the guest that the timer model moved since QEMU
- *     started (vms_timer_arms); it is not in the snapshot.
+ *     LAPIC timer arms by the guest that the timer model moved since the
+ *     start of the run (vms_timer_arms); a restored VM continues the count
+ *     of its snapshot.
  *   SNAP (controller to VM, empty, in place of a GO): stop at this slice end
  *     for a snapshot. The VM stops at the same instruction and then sends
  *     SNAPPED. At the next start it reads the GO of the next slice.

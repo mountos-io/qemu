@@ -34,10 +34,10 @@
  * TSC-deadline mode. The PIT, the HPET, the RTC and the ACPI PM timer do not
  * change.
  *
- * Snapshot: the draw is a pure function, so it has no state. Section
- * "vms-timer" (version 2) holds the start seed, the seed in use and
- * jitter-ns. A load fails unless the start seed and jitter-ns are those of
- * the command line. The seed in use then applies, so a cut taken after a
+ * Snapshot: the draw is a pure function, so it has no draw state. Section
+ * "vms-timer" (version 3) holds the start seed, the seed in use, jitter-ns
+ * and the guest arm count. A load refuses versions 1 and 2, and fails
+ * unless the start seed and jitter-ns are those of the command line. The seed in use then applies, so a cut taken after a
  * reseed loads and runs with the seed of its branch. The section priority is
  * above the APIC priority, so the section loads before the APICs in each
  * registration order, and the APIC load arms the timer from the saved true
@@ -107,8 +107,9 @@ void vms_timer_fire(uint32_t id, int64_t due);
 void vms_timer_del(QEMUTimer *timer, uint32_t id);
 
 /*
- * The LAPIC timer arms by the guest that the model moved since QEMU started.
- * Load and reseed arms do not count. Always 0 with jitter off.
+ * The LAPIC timer arms by the guest that the model moved since the start of
+ * the run: a loaded snapshot gives its count, and a reseed keeps it. Load and
+ * reseed arms do not count. Always 0 with jitter off.
  */
 uint64_t vms_timer_arms(void);
 

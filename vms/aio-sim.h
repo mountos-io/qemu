@@ -80,7 +80,12 @@
  * volatile (unflushed) until a flush that the guest submitted after that
  * completion completes without error. A write with FUA (the guest turned the
  * write cache off) is durable at its completion; it stays in the file only
- * over an older unflushed write. A flush that fails leaves the writes it
+ * over an older unflushed write. A failed write is in the model only with the
+ * bytes that its fate wrote: all of them when kept (with FUA, durable as
+ * above), none when lost, and each run of kept units when torn. So a failed
+ * write never keeps the undo of an older write from bytes that it did not
+ * write. The snapshot keeps the fate of each kept request, so this holds
+ * after a load too. A flush that fails leaves the writes it
  * covers stuck, as a cache that may have lost them: no later flush makes them
  * durable, and a crash gives them a seeded fate. A stuck write that newer
  * durable or flushed writes cover in full leaves the model: a crash cannot

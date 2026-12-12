@@ -781,36 +781,80 @@ static void dirty_free_covered_locked(BlockBackend *blk)
 }
 
 /*
+ * The next run of bytes of the write e, at or after *pos from its offset,
+ * that the write changed on the image: all bytes for a kept fate, none for a
+ * lost fate, each run of the units that torn_keeps keeps for a torn fate (the
+ * units of vms_aio_write). Sets *pos and *end to the run; false when no run
+ * is left. Only these bytes can be new at a crash: a record of other bytes
+ * would keep the undo of an older write from them.
+ */
+static bool written_run(const Entry *e, int64_t *pos, int64_t *end)
+{
+    int64_t u = model->atomic_bytes;
+    int64_t base = e->offset / u, n, j;
+
+    if (*pos >= e->bytes || e->fate == FATE_LOST) {
+        return false;
+    }
+    if (e->fate == FATE_KEPT) {
+        *end = e->bytes;
+        return true;
+    }
+    n = units_of(e->offset, e->bytes);
+    j = (e->offset + *pos) / u - base;
+    while (j < n && !torn_keeps(e->draw, j, n)) {
+        j++;
+    }
+    if (j == n) {
+        return false;
+    }
+    *pos = MAX(*pos, (base + j) * u - e->offset);
+    while (j < n && torn_keeps(e->draw, j, n)) {
+        j++;
+    }
+    *end = MIN(e->bytes, (base + j) * u - e->offset);
+    return true;
+}
+
+/*
  * Caller holds the lock. A released write with undo bytes stays volatile
- * until a flush covers it; the entry gives its undo bytes to the dirty list.
- * A durable write (FUA) is a record only over an older record: it keeps the
- * undo of that write from going under it at a crash.
+ * until a flush covers it; the entry gives the undo bytes of each run that
+ * it wrote (written_run) to the dirty list and frees the rest. A durable
+ * write (FUA) is a record only over an older record: it keeps the undo of
+ * that write from going under it at a crash.
  */
 static void dirty_add_locked(Entry *e)
 {
-    Dirty *d;
+    int64_t pos, end, held = 0;
+    bool durable = false;
 
     ++released;
-    if (e->fua && (!g_hash_table_contains(dirty_count, e->blk) ||
-                   !dirty_under_locked(NULL, e->blk, e->offset, e->bytes,
-                                       false))) {
-        undo_total -= e->bytes;
-        g_free(e->undo);
-        e->undo = NULL;
-        return;
+    for (pos = 0; written_run(e, &pos, &end); pos = end) {
+        Dirty *d;
+
+        if (e->fua && (!g_hash_table_contains(dirty_count, e->blk) ||
+                       !dirty_under_locked(NULL, e->blk, e->offset + pos,
+                                           end - pos, false))) {
+            continue;
+        }
+        d = g_new0(Dirty, 1);
+        d->blk = e->blk;
+        d->seq = e->seq;
+        d->rel = released;
+        d->offset = e->offset + pos;
+        d->bytes = end - pos;
+        d->durable = e->fua;
+        d->undo = d->bytes == e->bytes ? g_steal_pointer(&e->undo)
+                                       : g_memdup2(e->undo + pos, d->bytes);
+        held += d->bytes;
+        durable = durable || d->durable;
+        dirty_push_locked(d);
     }
-    d = g_new0(Dirty, 1);
-    d->blk = e->blk;
-    d->seq = e->seq;
-    d->rel = released;
-    d->offset = e->offset;
-    d->bytes = e->bytes;
-    d->durable = e->fua;
-    d->undo = e->undo;
+    undo_total -= e->bytes - held;
+    g_free(e->undo);
     e->undo = NULL;
-    dirty_push_locked(d);
-    if (d->durable) {
-        dirty_free_covered_locked(d->blk);
+    if (durable) {
+        dirty_free_covered_locked(e->blk);
     }
 }
 
@@ -1604,8 +1648,9 @@ static void put_str(QEMUFile *f, const char *p)
  * deadline u64, host ret u32, device path (u32 length and bytes), queue index
  * u32, head u32, in_len u32, status address u64, offset u64, bytes u64, kind
  * u32, fua u8, upto u64, fault u8 (1 only for a fault in fault_total), ignored
- * u8 (the error policy ignores ret, so the guest sees success), undo length u64
- * (0 or bytes) and the undo bytes. Then the unflushed writes: count u32, per
+ * u8 (the error policy ignores ret, so the guest sees success), fate u8
+ * (FATE_*: what the host part wrote) and its draw u64, undo length u64 (0 or
+ * bytes) and the undo bytes. Then the unflushed writes: count u32, per
  * write device path, seq u64, rel u64, offset u64, bytes u64, durable u8, stuck
  * u8 and the undo bytes. A load counts each restored fault: the saved
  * fault_total holds it.
@@ -1696,6 +1741,8 @@ static bool save_entry(QEMUFile *f, Entry *e, Error **errp)
     /* ret holds the fault; the byte only keeps the count consistent. */
     qemu_put_byte(f, e->fault && e->counted);
     qemu_put_byte(f, ignored);
+    qemu_put_byte(f, e->fate);
+    qemu_put_be64(f, e->draw);
     qemu_put_be64(f, e->undo ? e->bytes : 0);
     if (e->undo) {
         qemu_put_buffer(f, e->undo, e->bytes);
@@ -1723,7 +1770,8 @@ static void crash_put(GByteArray *b, uint64_t seq, int64_t offset,
 /*
  * Caller holds the lock. The crash file bytes: the kept writes and the
  * unflushed writes with their undo bytes, so a crash restore can lose or
- * tear them on a copy of the disk.
+ * tear them on a copy of the disk. A kept write has a record for each run
+ * that it wrote (written_run) only.
  */
 static GByteArray *crash_bytes(void)
 {
@@ -1737,9 +1785,11 @@ static GByteArray *crash_bytes(void)
     g_byte_array_append(b, w, 4);
     for (GList *l = queue; l; l = l->next) {
         Entry *e = l->data;
+        int64_t pos, end;
 
-        if (e->undo) {
-            crash_put(b, e->seq, e->offset, e->bytes, 0, e->undo);
+        for (pos = 0; e->undo && written_run(e, &pos, &end); pos = end) {
+            crash_put(b, e->seq, e->offset + pos, end - pos, 0,
+                      e->undo + pos);
             n++;
         }
     }
@@ -2056,9 +2106,15 @@ static bool queue_load(QEMUFile *f, void *pv, size_t size,
         e->upto = qemu_get_be64(f);
         e->fault = qemu_get_byte(f);
         e->ignored = qemu_get_byte(f);
+        e->fate = qemu_get_byte(f);
+        e->draw = qemu_get_be64(f);
         e->counted = true;
         undo = qemu_get_be64(f);
+        /* Only a write has a fate other than kept; torn needs two units. */
         if (offset > INT64_MAX || bytes > BDRV_REQUEST_MAX_BYTES ||
+            e->fate > FATE_TORN ||
+            (e->fate != FATE_KEPT && e->kind != VMS_AIO_WRITE) ||
+            (e->fate == FATE_TORN && units_of(offset, bytes) < 2) ||
             (undo && undo != bytes) || e->upto > released ||
             undo > model->undo_max_mib * MiB - undo_total) {
             error_setg(errp, "vms: request seq=%" PRIu64 " at %" PRIu64
@@ -2115,8 +2171,8 @@ static const VMStateInfo queue_info = {
 
 static const VMStateDescription vmstate_aio = {
     .name = "vms-aio",
-    .version_id = 10,
-    .minimum_version_id = 10,
+    .version_id = 11,
+    .minimum_version_id = 11,
     .fields = (const VMStateField[]) {
         {
             .name = "queue",

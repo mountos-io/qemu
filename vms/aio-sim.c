@@ -1360,8 +1360,11 @@ bool vms_aio_hold(void *acb, int ret)
         return false;
     }
     e->ret = e->fault ? -EIO : ret;
-    /* The model did not draw this error: a run with it does not replay. */
-    if (ret < 0 && !e->fault && strict) {
+    /*
+     * ret is the host result, apart from the drawn fault: a host error does
+     * not replay, also when the model drew a fault for this request.
+     */
+    if (ret < 0 && strict) {
         qemu_mutex_unlock(&lock);
         host_io_exit(e->blk, "request", strerror(-ret));
     }

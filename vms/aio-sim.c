@@ -72,7 +72,7 @@ typedef struct Entry {
     int64_t offset;
     int64_t bytes;
     int kind;
-    /* A write that is durable at its completion. */
+    /* FUA write: durable at its completion when it does not fail. */
     bool fua;
     bool fault;
     /* The error policy ignores ret: the guest sees success. */
@@ -819,20 +819,21 @@ static bool written_run(const Entry *e, int64_t *pos, int64_t *end)
 /*
  * Caller holds the lock. A released write with undo bytes stays volatile
  * until a flush covers it; the entry gives the undo bytes of each run that
- * it wrote (written_run) to the dirty list and frees the rest. A durable
- * write (FUA) is a record only over an older record: it keeps the undo of
- * that write from going under it at a crash.
+ * it wrote (written_run) to the dirty list and frees the rest. A good FUA
+ * write is durable and is a record only over an older record: it keeps the
+ * undo of that write from going under it at a crash. A failed write is
+ * volatile even with FUA: only a later good flush makes its bytes durable.
  */
 static void dirty_add_locked(Entry *e)
 {
     int64_t pos, end, held = 0;
-    bool durable = false;
+    bool fua = e->fua && e->ret == 0, durable = false;
 
     ++released;
     for (pos = 0; written_run(e, &pos, &end); pos = end) {
         Dirty *d;
 
-        if (e->fua && (!g_hash_table_contains(dirty_count, e->blk) ||
+        if (fua && (!g_hash_table_contains(dirty_count, e->blk) ||
                        !dirty_under_locked(NULL, e->blk, e->offset + pos,
                                            end - pos, false))) {
             continue;
@@ -843,7 +844,7 @@ static void dirty_add_locked(Entry *e)
         d->rel = released;
         d->offset = e->offset + pos;
         d->bytes = end - pos;
-        d->durable = e->fua;
+        d->durable = fua;
         d->undo = d->bytes == e->bytes ? g_steal_pointer(&e->undo)
                                        : g_memdup2(e->undo + pos, d->bytes);
         held += d->bytes;

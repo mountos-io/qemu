@@ -68,10 +68,13 @@
  * VMS_AIO_OTHER) at the end of that line.
  *
  * Host errors: a request that the host fails (a full host disk, a host EIO)
- * was not drawn by the model, so the run does not replay. With strict=on it
- * ends QEMU with status VMS_AIO_EXIT_HOST_IO; else the trace has a
- * "host-error" line and the guest sees the error. A failed undo read (below)
- * also ends QEMU with status VMS_AIO_EXIT_HOST_IO.
+ * does not replay, also when the model drew a fault for it. With strict=on
+ * it ends QEMU with status VMS_AIO_EXIT_HOST_IO. With strict=off, a request
+ * with no model fault gets a "host-error" line in the trace and the guest
+ * sees the host error; a request with a model fault gives the guest the
+ * drawn EIO and no line. A lost write does not reach the host, so it gets no
+ * host error. A failed undo read (below) also ends QEMU with status
+ * VMS_AIO_EXIT_HOST_IO.
  *
  * Crash file: with crash-file set, each write reads the bytes it replaces (the
  * undo bytes) in its host part, before the host write. The submit does not
@@ -167,7 +170,7 @@
 
 /*
  * Exit status for a host I/O error under strict=on: a request that the host
- * failed without a model draw, or a failed undo read. A full or failing host
+ * failed, with or without a model fault, or a failed undo read. A full or failing host
  * disk is a host fault, not a model limit, so it has its own even status.
  */
 #define VMS_AIO_EXIT_HOST_IO 118

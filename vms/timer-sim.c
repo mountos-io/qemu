@@ -293,10 +293,6 @@ void vms_timer_del(QEMUTimer *timer, uint32_t id)
     fflush(trace);
 }
 
-/*
- * Saves the settings and the fire time of each pending LAPIC timer. A
- * deadline with no pending timer is a broken APIC state: the save fails.
- */
 static void wire_clear(void)
 {
     g_free(wire.pend);
@@ -304,6 +300,10 @@ static void wire_clear(void)
     wire.npend = 0;
 }
 
+/*
+ * Saves the settings and the fire time of each pending LAPIC timer. A
+ * deadline with no pending timer is a broken APIC state: the save fails.
+ */
 static int timer_pre_save(void *opaque)
 {
     wire_clear();

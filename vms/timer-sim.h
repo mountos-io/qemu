@@ -53,7 +53,9 @@
  * an APIC deadline has no saved fire time (that timer then holds its true
  * deadline until the load ends), when a saved fire time has no APIC
  * deadline, or, with jitter-ns above 0, when the snapshot has no vms-timer
- * section.
+ * section. Only a run with the object saves the two sections. A snapshot
+ * from a run with no object has neither, and its load is not refused: each
+ * pending timer then holds its true deadline, never an earlier fire.
  *
  * Reseed: a set of "seed" (qom-set) while the VM is stopped after start
  * gives the seed of a search branch. Each pending timer then fires at the

@@ -21,21 +21,36 @@
 #define LVT_PERIODIC (1U << 17)
 
 /*
+ * A pending LAPIC timer in a snapshot: APIC id, true deadline, fire time
+ * and the period that gave the bound of its draw (0: one-shot).
+ */
+typedef struct VmsTimerPend {
+    uint32_t id;
+    int64_t due;
+    int64_t at;
+    uint64_t per;
+} VmsTimerPend;
+
+/*
  * Settings of the vms-timer-model object. start is the seed at start (the
  * command line, or the start seed of a loaded snapshot); seed is the seed
  * in use, which a reseed changes. arms counts the guest arms since the start
  * of the run; a load sets it from the snapshot and a reseed keeps it.
+ * npend and pend are the pending timers of a snapshot; only the snapshot
+ * copy (wire) uses them.
  */
 typedef struct VmsTimerModel {
     uint64_t start;
     uint64_t seed;
     uint64_t jitter_ns;
     uint64_t arms;
+    int32_t npend;
+    VmsTimerPend *pend;
 } VmsTimerModel;
 
 /*
- * A registered LAPIC timer: its QEMU timer, APIC id, true deadline and the
- * registers that give its period.
+ * A registered LAPIC timer: its QEMU timer, APIC id, true deadline, the
+ * registers that give its period, and the period of its last draw.
  */
 typedef struct VmsTimerRef {
     QEMUTimer *timer;
@@ -44,6 +59,7 @@ typedef struct VmsTimerRef {
     const uint32_t *lvt;
     const uint32_t *count;
     const int *shift;
+    uint64_t per;
 } VmsTimerRef;
 
 /* The object settings; NULL without the object. */
@@ -98,8 +114,23 @@ static VmsTimerRef *ref_of(uint32_t id)
     return NULL;
 }
 
+static void trace_arm(const char *kind, uint32_t id, int64_t now,
+                      int64_t due, int64_t at, uint64_t p)
+{
+    if (!trace_on()) {
+        return;
+    }
+    fprintf(trace, "%s apic=%" PRIu32 " now=%" PRId64 " due=%" PRId64
+            " at=%" PRId64, kind, id, now, due, at);
+    if (p) {
+        fprintf(trace, " per=%" PRIu64, p);
+    }
+    fputc('\n', trace);
+    fflush(trace);
+}
+
 /* The seeded fire time of the timer of r with true deadline due. */
-static int64_t fire_at(const VmsTimerRef *r, uint32_t id, int64_t due,
+static int64_t fire_at(VmsTimerRef *r, uint32_t id, int64_t due,
                        const char *kind)
 {
     uint64_t p = period(r);
@@ -112,15 +143,41 @@ static int64_t fire_at(const VmsTimerRef *r, uint32_t id, int64_t due,
     }
     now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     at = MAX(due + (int64_t)j, now);
-    if (trace_on()) {
-        fprintf(trace, "%s apic=%" PRIu32 " now=%" PRId64 " due=%" PRId64
-                " at=%" PRId64, kind, id, now, due, at);
-        if (p) {
-            fprintf(trace, " per=%" PRIu64, p);
-        }
-        fputc('\n', trace);
-        fflush(trace);
+    if (r) {
+        r->per = p;
     }
+    trace_arm(kind, id, now, due, at, p);
+    return at;
+}
+
+/*
+ * The saved fire time of the pending timer of r in the loaded snapshot,
+ * with no draw. The snapshot holds the timer exactly when the APIC holds a
+ * deadline, so a missing or other entry is a broken snapshot: QEMU ends.
+ */
+static int64_t load_at(VmsTimerRef *r, uint32_t id, int64_t due)
+{
+    const VmsTimerPend *e = NULL;
+    int64_t now, at;
+
+    for (int32_t i = 0; i < wire.npend; i++) {
+        if (wire.pend[i].id == id) {
+            e = &wire.pend[i];
+            break;
+        }
+    }
+    if (!e || e->due != due) {
+        error_report("vms: the snapshot has no fire time for the LAPIC "
+                     "timer of APIC %" PRIu32 " with deadline %" PRId64,
+                     id, due);
+        exit(1);
+    }
+    now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    at = MAX(e->at, now);
+    if (r) {
+        r->per = e->per;
+    }
+    trace_arm("load", id, now, due, at, e->per);
     return at;
 }
 
@@ -129,10 +186,11 @@ int64_t vms_timer_at(uint32_t id, int64_t due, bool load)
     if (!on()) {
         return due;
     }
-    if (!load) {
-        model->arms++;
+    if (load) {
+        return load_at(ref_of(id), id, due);
     }
-    return fire_at(ref_of(id), id, due, load ? "load" : "arm");
+    model->arms++;
+    return fire_at(ref_of(id), id, due, "arm");
 }
 
 uint64_t vms_timer_arms(void)
@@ -223,18 +281,75 @@ void vms_timer_del(QEMUTimer *timer, uint32_t id)
     fflush(trace);
 }
 
+/*
+ * Saves the settings and the fire time of each pending LAPIC timer. A
+ * deadline with no pending timer is a broken APIC state: the save fails.
+ */
 static int timer_pre_save(void *opaque)
 {
+    g_free(wire.pend);
     wire = *model;
+    wire.pend = g_new0(VmsTimerPend, g_slist_length(refs));
+    if (!on()) {
+        return 0;
+    }
+    for (GSList *l = refs; l; l = l->next) {
+        VmsTimerRef *r = l->data;
+
+        if (*r->due == -1) {
+            continue;
+        }
+        if (!timer_pending(r->timer)) {
+            error_report("vms: the LAPIC timer of APIC %" PRIu32 " has "
+                         "deadline %" PRId64 " and no pending fire", r->id,
+                         *r->due);
+            return -1;
+        }
+        wire.pend[wire.npend++] = (VmsTimerPend) {
+            .id = r->id, .due = *r->due,
+            .at = timer_expire_time_ns(r->timer), .per = r->per };
+    }
+    return 0;
+}
+
+static int timer_pre_load(void *opaque)
+{
+    g_free(wire.pend);
+    wire.pend = NULL;
+    wire.npend = 0;
     return 0;
 }
 
 /*
  * A snapshot loads only under its start seed and jitter-ns. Its seed in use
- * (a branch reseed) then applies, before the APIC load arms its timer.
+ * (a branch reseed) then applies, before the APIC load arms its timer with
+ * the saved fire time. A saved fire time is never before its deadline.
  */
 static bool timer_post_load(void *opaque, int version_id, Error **errp)
 {
+    if (version_id < 4) {
+        error_setg(errp, "vms: the vms-timer section has version %d, which "
+                   "has no fire times of pending timers; this build loads "
+                   "only version 4", version_id);
+        return false;
+    }
+    for (int32_t i = 0; i < wire.npend; i++) {
+        const VmsTimerPend *e = &wire.pend[i];
+
+        if (e->due < 0 || e->at < e->due) {
+            error_setg(errp, "vms: the snapshot has fire time %" PRId64
+                       " for deadline %" PRId64 " of APIC %" PRIu32,
+                       e->at, e->due, e->id);
+            return false;
+        }
+        for (int32_t k = 0; k < i; k++) {
+            if (wire.pend[k].id == e->id) {
+                error_setg(errp, "vms: the snapshot has two pending timers "
+                           "of APIC %" PRIu32, e->id);
+                return false;
+            }
+        }
+    }
     if (wire.start != model->start || wire.jitter_ns != model->jitter_ns) {
         error_setg(errp, "vms: vms-timer-model has seed %" PRIu64 " jitter-ns %"
                    PRIu64 ", the snapshot has seed %" PRIu64 " jitter-ns %"
@@ -247,25 +362,43 @@ static bool timer_post_load(void *opaque, int version_id, Error **errp)
     return true;
 }
 
+static const VMStateDescription vmstate_pend = {
+    .name = "vms-timer-pend",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(id, VmsTimerPend),
+        VMSTATE_INT64(due, VmsTimerPend),
+        VMSTATE_INT64(at, VmsTimerPend),
+        VMSTATE_UINT64(per, VmsTimerPend),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 /*
- * Versions 1 (no start seed) and 2 (no arm count) are refused. A priority
+ * Versions 1 (no start seed) and 2 (no arm count) are refused by the
+ * minimum version, version 3 (no fire times) by the post load. A priority
  * above the APIC priority puts this section before the APICs in the stream,
- * so the APIC load draws with the loaded seed. MIG_PRI_APIC + 1 is the GICv3
- * ITS priority, which no x86 device uses.
+ * so the APIC load finds the saved fire times and the loaded seed.
+ * MIG_PRI_APIC + 1 is the GICv3 ITS priority, which no x86 device uses.
  */
 QEMU_BUILD_BUG_ON(MIG_PRI_APIC + 1 > MIG_PRI_MAX);
 static const VMStateDescription vmstate_timer = {
     .name = "vms-timer",
-    .version_id = 3,
+    .version_id = 4,
     .minimum_version_id = 3,
     .priority = MIG_PRI_APIC + 1,
     .pre_save = timer_pre_save,
+    .pre_load = timer_pre_load,
     .post_load_errp = timer_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT64(start, VmsTimerModel),
         VMSTATE_UINT64(seed, VmsTimerModel),
         VMSTATE_UINT64(jitter_ns, VmsTimerModel),
         VMSTATE_UINT64(arms, VmsTimerModel),
+        VMSTATE_INT32_V(npend, VmsTimerModel, 4),
+        VMSTATE_STRUCT_VARRAY_ALLOC(pend, VmsTimerModel, npend, 4,
+                                    vmstate_pend, VmsTimerPend),
         VMSTATE_END_OF_LIST()
     },
 };

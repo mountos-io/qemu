@@ -16,10 +16,12 @@
  * << count shift has B = min(jitter-ns, P / 2), and J = 0 when B is 0. The
  * fire then comes before the next deadline (due + P), so its re-arm is never
  * at now and gives no catch-up fire, and two fires are more than P / 2
- * apart: at least P - B + 1. The draw reads P from the APIC registers, also
- * at a load and a reseed. A guest write of the divide configuration while a
- * periodic timer is pending changes P without a re-arm, so a cut in that
- * window can give a load draw that the continued run did not use.
+ * apart: at least P - B + 1. The draw reads P from the APIC registers at
+ * the arm and at a reseed. A guest write of the divide configuration while a
+ * periodic timer is pending changes P without a re-arm; the pending fire
+ * keeps its draw, and the re-arm after the fire draws with the new P. When
+ * the new P is less than the draw, deadlines of the new period pass before
+ * that fire, and the re-arms after it fire at once until one is after now.
  *
  * Rules: a timer never fires before its deadline or before its arm time. The
  * APIC keeps the true deadline (next_time, timer_expiry), so a periodic timer
@@ -34,15 +36,20 @@
  * TSC-deadline mode. The PIT, the HPET, the RTC and the ACPI PM timer do not
  * change.
  *
- * Snapshot: the draw is a pure function, so it has no draw state. Section
- * "vms-timer" (version 3) holds the start seed, the seed in use, jitter-ns
- * and the guest arm count. A load refuses versions 1 and 2, and fails
- * unless the start seed and jitter-ns are those of the command line. The
- * seed in use then applies, so a cut taken after a reseed loads and runs
- * with the seed of its branch. The section priority is
- * above the APIC priority, so the section loads before the APICs in each
- * registration order, and the APIC load arms the timer from the saved true
- * deadline with the draw of that seed.
+ * Snapshot: section "vms-timer" (version 4) holds the start seed, the seed
+ * in use, jitter-ns, the guest arm count and, for each pending LAPIC timer,
+ * the APIC id, the true deadline, the fire time and the period of its draw.
+ * A load refuses versions 1 to 3, and fails unless the start seed and
+ * jitter-ns are those of the command line and each fire time is at or
+ * after its deadline. The seed in use then applies, so a cut taken after a
+ * reseed runs with the seed of its branch. The section priority is above
+ * the APIC priority, so the section loads before the APICs in each
+ * registration order. The APIC load arms the timer from the saved true
+ * deadline at the saved fire time, max(at, now), with no draw: a cut never
+ * changes a fire time, also after a guest write of the divide
+ * configuration. A save fails when an APIC has a deadline and no pending
+ * timer, and a load ends QEMU (exit 1) when an APIC has a deadline and the
+ * section has no fire time for it.
  *
  * Reseed: a set of "seed" (qom-set) while the VM is stopped after start
  * gives the seed of a search branch. Each pending timer then fires at the
@@ -54,8 +61,9 @@
  * a periodic timer, "fire apic=<id> now=<ns>
  * due=<ns>" for each fire, "late apic=<id> now=<ns> due=<ns>" for each
  * delivery by a guest write, "del apic=<id>" for each delete of a pending
- * timer by a guest write (no clock read), "load ..." (as arm) for each timer
- * armed by a load, "reseed seed=<n>" for each seed set after start and
+ * timer by a guest write (no clock read), "load ..." (as arm, with the
+ * saved fire time and the period of its draw) for each timer armed by a
+ * load, "reseed seed=<n>" for each seed set after start and
  * "seed ..." (as arm) for each timer armed by it. The trace ends at the guest
  * shutdown request.
  *

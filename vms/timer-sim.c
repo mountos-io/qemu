@@ -66,6 +66,14 @@ typedef struct VmsTimerRef {
 static VmsTimerModel *model;
 /* The settings in a snapshot: copied at save, compared at load. */
 static VmsTimerModel wire;
+/*
+ * Load state: loaded is set when the vms-timer section loads, nload counts
+ * the saved fire times that the APIC loads used, and load_err holds the
+ * first APIC load that found no saved fire time.
+ */
+static bool loaded;
+static int32_t nload;
+static Error *load_err;
 static GSList *refs;
 static FILE *trace;
 static bool shut;
@@ -153,7 +161,8 @@ static int64_t fire_at(VmsTimerRef *r, uint32_t id, int64_t due,
 /*
  * The saved fire time of the pending timer of r in the loaded snapshot,
  * with no draw. The snapshot holds the timer exactly when the APIC holds a
- * deadline, so a missing or other entry is a broken snapshot: QEMU ends.
+ * deadline, so a missing or other entry is a broken snapshot: the true
+ * deadline then applies, and the section "vms-timer-end" fails the load.
  */
 static int64_t load_at(VmsTimerRef *r, uint32_t id, int64_t due)
 {
@@ -166,12 +175,15 @@ static int64_t load_at(VmsTimerRef *r, uint32_t id, int64_t due)
             break;
         }
     }
-    if (!e || e->due != due) {
-        error_report("vms: the snapshot has no fire time for the LAPIC "
-                     "timer of APIC %" PRIu32 " with deadline %" PRId64,
-                     id, due);
-        exit(1);
+    if (!loaded || !e || e->due != due) {
+        if (!load_err) {
+            error_setg(&load_err, "vms: the snapshot has no fire time for "
+                       "the LAPIC timer of APIC %" PRIu32 " with deadline %"
+                       PRId64, id, due);
+        }
+        return due;
     }
+    nload++;
     now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     at = MAX(e->at, now);
     if (r) {
@@ -285,9 +297,16 @@ void vms_timer_del(QEMUTimer *timer, uint32_t id)
  * Saves the settings and the fire time of each pending LAPIC timer. A
  * deadline with no pending timer is a broken APIC state: the save fails.
  */
-static int timer_pre_save(void *opaque)
+static void wire_clear(void)
 {
     g_free(wire.pend);
+    wire.pend = NULL;
+    wire.npend = 0;
+}
+
+static int timer_pre_save(void *opaque)
+{
+    wire_clear();
     wire = *model;
     wire.pend = g_new0(VmsTimerPend, g_slist_length(refs));
     if (!on()) {
@@ -303,6 +322,7 @@ static int timer_pre_save(void *opaque)
             error_report("vms: the LAPIC timer of APIC %" PRIu32 " has "
                          "deadline %" PRId64 " and no pending fire", r->id,
                          *r->due);
+            wire_clear();
             return -1;
         }
         wire.pend[wire.npend++] = (VmsTimerPend) {
@@ -312,12 +332,25 @@ static int timer_pre_save(void *opaque)
     return 0;
 }
 
+static void timer_post_save(void *opaque)
+{
+    wire_clear();
+}
+
 static int timer_pre_load(void *opaque)
 {
-    g_free(wire.pend);
-    wire.pend = NULL;
-    wire.npend = 0;
+    wire_clear();
+    error_free(load_err);
+    load_err = NULL;
+    loaded = false;
+    nload = 0;
     return 0;
+}
+
+/* The array has at most one entry for each registered LAPIC timer. */
+static bool npend_ok(void *opaque, int version_id)
+{
+    return wire.npend >= 0 && (guint)wire.npend <= g_slist_length(refs);
 }
 
 /*
@@ -359,7 +392,37 @@ static bool timer_post_load(void *opaque, int version_id, Error **errp)
     }
     model->seed = wire.seed;
     model->arms = wire.arms;
+    loaded = true;
     return true;
+}
+
+/*
+ * After the APIC loads: each APIC deadline used a saved fire time and each
+ * saved fire time was used. With jitter on, the snapshot must have the
+ * vms-timer section.
+ */
+static bool end_post_load(void *opaque, int version_id, Error **errp)
+{
+    bool ok = true;
+
+    if (on() && !loaded) {
+        error_setg(errp, "vms: the snapshot has no vms-timer section");
+        ok = false;
+    } else if (load_err) {
+        error_propagate(errp, load_err);
+        load_err = NULL;
+        ok = false;
+    } else if (nload != wire.npend) {
+        error_setg(errp, "vms: the snapshot has %" PRId32 " fire times for "
+                   "%" PRId32 " LAPIC timer deadlines", wire.npend, nload);
+        ok = false;
+    }
+    error_free(load_err);
+    load_err = NULL;
+    loaded = false;
+    nload = 0;
+    wire_clear();
+    return ok;
 }
 
 static const VMStateDescription vmstate_pend = {
@@ -389,6 +452,7 @@ static const VMStateDescription vmstate_timer = {
     .minimum_version_id = 3,
     .priority = MIG_PRI_APIC + 1,
     .pre_save = timer_pre_save,
+    .post_save = timer_post_save,
     .pre_load = timer_pre_load,
     .post_load_errp = timer_post_load,
     .fields = (const VMStateField[]) {
@@ -397,8 +461,23 @@ static const VMStateDescription vmstate_timer = {
         VMSTATE_UINT64(jitter_ns, VmsTimerModel),
         VMSTATE_UINT64(arms, VmsTimerModel),
         VMSTATE_INT32_V(npend, VmsTimerModel, 4),
+        VMSTATE_VALIDATE("npend at most the LAPIC timer count", npend_ok),
         VMSTATE_STRUCT_VARRAY_ALLOC(pend, VmsTimerModel, npend, 4,
                                     vmstate_pend, VmsTimerPend),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+/*
+ * No data. The default priority puts this section after the APICs, so its
+ * post load sees the result of each APIC load.
+ */
+static const VMStateDescription vmstate_timer_end = {
+    .name = "vms-timer-end",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .post_load_errp = end_post_load,
+    .fields = (const VMStateField[]) {
         VMSTATE_END_OF_LIST()
     },
 };
@@ -518,6 +597,7 @@ static void model_complete(UserCreatable *uc, Error **errp)
     o->s.start = o->s.seed;
     model = &o->s;
     vmstate_register(NULL, 0, &vmstate_timer, &wire);
+    vmstate_register(NULL, 0, &vmstate_timer_end, &wire);
     qemu_register_shutdown_notifier(&shutdown_notifier);
 }
 

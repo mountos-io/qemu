@@ -48,8 +48,12 @@
  * deadline at the saved fire time, max(at, now), with no draw: a cut never
  * changes a fire time, also after a guest write of the divide
  * configuration. A save fails when an APIC has a deadline and no pending
- * timer, and a load ends QEMU (exit 1) when an APIC has a deadline and the
- * section has no fire time for it.
+ * timer. A load refuses more pending timers than LAPIC timers. Section
+ * "vms-timer-end" (no data) loads after the APICs and fails the load when
+ * an APIC deadline has no saved fire time (that timer then holds its true
+ * deadline until the load ends), when a saved fire time has no APIC
+ * deadline, or, with jitter-ns above 0, when the snapshot has no vms-timer
+ * section.
  *
  * Reseed: a set of "seed" (qom-set) while the VM is stopped after start
  * gives the seed of a search branch. Each pending timer then fires at the

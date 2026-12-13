@@ -2008,6 +2008,9 @@ static int loadvm_postcopy_handle_advise(MigrationIncomingState *mis,
     uint64_t remote_pagesize_summary, local_pagesize_summary, remote_tps;
     size_t page_size = qemu_target_page_size();
 
+    if (!vms_timer_load_refuse("postcopy", errp)) {
+        return -EINVAL;
+    }
     trace_loadvm_postcopy_handle_advise();
     if (ps != POSTCOPY_INCOMING_NONE) {
         error_setg(errp, "CMD_POSTCOPY_ADVISE in wrong postcopy state (%d)",

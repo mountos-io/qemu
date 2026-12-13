@@ -135,9 +135,14 @@ void vms_timer_load_begin(void);
 /*
  * Ends a snapshot load whose sections all loaded. With jitter-ns above 0,
  * fails unless the vms-timer-end section of this load passed, so the load
- * of a snapshot from a run with no object fails before the guest runs. A
- * postcopy load is not checked.
+ * of a snapshot from a run with no object fails before the guest runs.
  */
 bool vms_timer_load_check(Error **errp);
+
+/*
+ * With jitter-ns above 0, fails a load ("what": postcopy, COLO) that does not
+ * end through vms_timer_load_check. Call it before the load reads a section.
+ */
+bool vms_timer_load_refuse(const char *what, Error **errp);
 
 #endif

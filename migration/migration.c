@@ -64,6 +64,7 @@
 #include "qemu/sockets.h"
 #include "system/kvm.h"
 #include "math.h"
+#include "vms/timer-sim.h"
 
 #define NOTIFIER_ELEM_INIT(array, elem)    \
     [elem] = NOTIFIER_WITH_RETURN_LIST_INITIALIZER((array)[elem])
@@ -741,6 +742,9 @@ process_incoming_migration_co(void *opaque)
     assert(mis->from_src_file);
 
     if (migrate_colo()) {
+        if (!vms_timer_load_refuse("COLO", &local_err)) {
+            goto fail;
+        }
         if (ram_block_discard_disable(true)) {
             error_setg(&local_err, "COLO: cannot disable RAM discard");
             goto fail;

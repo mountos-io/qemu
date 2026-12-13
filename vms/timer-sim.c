@@ -444,6 +444,17 @@ bool vms_timer_load_check(Error **errp)
     return true;
 }
 
+bool vms_timer_load_refuse(const char *what, Error **errp)
+{
+    if (!on()) {
+        return true;
+    }
+    error_setg(errp, "vms: vms-timer-model has jitter-ns %" PRIu64 ", a %s "
+               "load is refused: the timer check at the end of the load does "
+               "not run", model->jitter_ns, what);
+    return false;
+}
+
 static const VMStateDescription vmstate_pend = {
     .name = "vms-timer-pend",
     .version_id = 1,

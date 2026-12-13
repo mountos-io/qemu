@@ -13,8 +13,9 @@
  *
  * Scope: the model keeps only requests of a virtio-blk device in the main
  * AioContext, with request-merging and ioeventfd off, on a split ring without
- * in-order and without SCSI passthrough. Other requests (IDE, SCSI, NVMe, other AioContexts)
- * complete on the upstream path at host time; the trace shows them as "pass".
+ * in-order and without SCSI passthrough. Other requests (IDE, SCSI, NVMe,
+ * other AioContexts) complete on the upstream path at host time; the trace
+ * shows them as "pass".
  * With strict=on, such a request ends QEMU with status VMS_AIO_EXIT_STRICT.
  * The device id of a kept request is the qdev id of its device (for
  * virtio-blk-pci, the id of the PCI device). With strict=on, a kept request
@@ -31,6 +32,15 @@
  * kept requests it overlaps, so at a cut each request over a kept write is
  * kept too.
  *
+ * Draws: all values below are u64, and each sum and product wraps mod 2^64.
+ * x >> k is a logical shift. mix(x) is:
+ *   x = x + 0x9e3779b97f4a7c15
+ *   x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9
+ *   x = (x ^ (x >> 27)) * 0x94d049bb133111eb
+ *   mix(x) = x ^ (x >> 31)
+ * seed is the seed of the model. kind is the number of the kind below
+ * (VMS_AIO_READ 1, VMS_AIO_WRITE 2, VMS_AIO_FLUSH 3).
+ *
  * Draw key: a request of a kind with a draw (a fault rate above 0 for the
  * kind, or jitter-ns above 0) gets a key from its device id, its offset and
  * n, the count of requests of that device id, kind and offset before it. So
@@ -39,36 +49,54 @@
  * does not move them. A flush has offset 0, so the n-th flush of a device
  * has the key of n. The model keeps one count for each device id, kind and
  * offset that a request used, in memory and in the snapshot. A request at a
- * negative offset has n 0 and keeps no count.
+ * negative offset has n 0 and keeps no count. n starts at 0. The key is:
+ *   h = mix(offset), with offset as two's complement u64
+ *   h = mix(h ^ c) for each byte c of the device id, first to last
+ *   key = mix(h ^ n)
+ * The kind is not in the key; it is in the salt of each draw below.
  * The counts are at most key-max (default 1048576, at most 16777216). A
  * request that needs one more count ends QEMU with status
  * VMS_AIO_EXIT_STRICT and names the limit, with strict=on or not: past the
  * limit no draw keeps the rule above, and the run ends at the same request
  * in each run. A snapshot with more than key-max counts does not load.
  *
- * Jitter: a request completes base-ns + per-kib-ns per KiB + a jitter after
- * its submit (or later, see Overlap). The jitter is a draw below jitter-ns
- * from the seed, the kind and the draw key, with a salt of its own.
+ * Jitter: a request completes base-ns + per-kib-ns * (bytes >> 10) + a
+ * jitter after its submit (or later, see Overlap). bytes is clamped to 0 and
+ * to the largest request of the block layer. The jitter is 0 when jitter-ns
+ * is 0, else
+ *   mix(mix(seed + 0x6a69747465726b79 + kind) ^ key) % jitter-ns
  *
  * Faults: eio-read-ppm, eio-write-ppm and eio-flush-ppm (0 to 1000000) give
- * the rate of reads, writes and flushes that complete with -EIO. The draw
- * uses the seed, the kind and the draw key, with a salt of its own. A request
- * at a negative offset draws no fault. The fate of a failed write (below)
- * uses the same key.
+ * the rate of reads, writes and flushes that complete with -EIO. A request of
+ * a kind with a rate above 0, at an offset of 0 or more, fails when
+ *   mix(mix(seed + 0x6661756c74656971 + kind) ^ key) % 1000000 < rate
+ * Other requests draw no fault. The fate of a failed write (below) uses the
+ * same key.
  * A failed write has a seeded fate: all its atomic units reach the image
  * (kept), none (lost), or a subset with at least one of each (torn; a write
  * of one unit is kept). eio-write-lost-ppm and eio-write-torn-ppm give the
  * share of failed writes (per million) that are lost and torn; the rest are
  * kept. Their sum must be at most 1000000. With one of them set, the other is
- * 0. With neither set, each fate has one third. A unit is atomic-bytes
- * (default 512, a power of two from 512 to 1 MiB) of the disk, aligned to the
- * disk start. The trace marks
+ * 0. With neither set, each fate has one third. The fate draw is
+ *   t = mix(mix(seed + 0x6661746577726974) ^ key)
+ * with no kind in it. With neither rate set, t % 3 gives kept (0), lost (1)
+ * or torn (2). Else p = t % 1000000 gives lost when p < eio-write-lost-ppm,
+ * torn when p < eio-write-lost-ppm + eio-write-torn-ppm, else kept. A torn
+ * fate of a write of one unit becomes kept.
+ * A unit is atomic-bytes (default 512, a power of two from 512 to 1 MiB) of
+ * the disk, aligned to the disk start. A write of bytes at offset has the
+ * n = (offset + bytes - 1) / atomic-bytes - offset / atomic-bytes + 1 units
+ * that it touches; unit j (0 to n - 1) is the j-th of them from the lowest.
+ * In a torn write of draw t, unit j keeps the new bytes when bit 0 of
+ * mix(t + j) is 1. When these bits keep all n units, all but unit n - 1
+ * keep them; when they keep none, only unit 0 keeps them. The other units
+ * keep the old bytes. The trace marks
  * each failed request with "fault=eio" on its submit line, the fate of a
  * failed write, and the kind (VMS_AIO_READ, VMS_AIO_WRITE, VMS_AIO_FLUSH or
  * VMS_AIO_OTHER) at the end of that line. Each write also has a line
  * "write seq=<n> offset=<n> fua=<0|1>" right after its submit line, with
- * " draw=<n>" (the fate draw of torn_keeps) when the write failed, so a
- * persistence oracle can replay the writes from the trace alone.
+ * " draw=<n>" (the fate draw t) when the write failed, so a persistence
+ * oracle can replay the writes and check each draw against the seed.
  *
  * Host errors: a request that the host fails (a full host disk, a host EIO)
  * does not replay, also when the model drew a fault for it. With strict=on
@@ -91,9 +119,10 @@
  * run of kept units when torn. These bytes are volatile even with FUA: only a
  * later good flush makes them durable. So a failed write never keeps the undo
  * of an older write from going under it at a crash. The snapshot keeps the
- * fate of each kept request, so this holds after a load too. A flush that fails leaves the writes it
- * covers stuck, as a cache that may have lost them: no later flush makes them
- * durable, and a crash gives them a seeded fate. A stuck write that newer
+ * fate of each kept request, so this holds after a load too. A flush that
+ * fails leaves the writes it covers stuck, as a cache that may have lost
+ * them: no later flush makes them durable, and a crash gives them a seeded
+ * fate. A stuck write that newer
  * durable or flushed writes cover in full leaves the model: a crash cannot
  * show its bytes. Each save writes the kept writes and the unflushed writes,
  * with their undo bytes, to that path. A crash restore can then lose or tear
@@ -141,6 +170,13 @@
  * the VM runs for a host time, so no line is written in that window. When the
  * VM runs again (shutdown action pause, then a reset and cont), the trace
  * starts again.
+ * The trace is a test artifact. It is not in the snapshot or in a digest,
+ * and it has no end line. A save is the last line of a run that stops at a
+ * cut; a run to the shutdown request has no last line of its own, and the
+ * requests after the request are not in it. An oracle that reads the trace
+ * must find the end by other means (the save line, or a count of requests
+ * from the guest) and must treat a missing tail or a last line with no
+ * newline as a failure, not as a run with no more requests.
  *
  * Shutdown window: the replay guarantee ends at the guest shutdown request.
  * Serial output and disk content that the VM makes between the request and
@@ -173,8 +209,9 @@
 
 /*
  * Exit status for a host I/O error under strict=on: a request that the host
- * failed, with or without a model fault, or a failed undo read. A full or failing host
- * disk is a host fault, not a model limit, so it has its own even status.
+ * failed, with or without a model fault, or a failed undo read. A full or
+ * failing host disk is a host fault, not a model limit, so it has its own
+ * even status.
  */
 #define VMS_AIO_EXIT_HOST_IO 118
 

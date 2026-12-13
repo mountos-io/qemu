@@ -95,8 +95,10 @@
  * failed write, and the kind (VMS_AIO_READ, VMS_AIO_WRITE, VMS_AIO_FLUSH or
  * VMS_AIO_OTHER) at the end of that line. Each write also has a line
  * "write seq=<n> offset=<n> fua=<0|1>" right after its submit line, with
- * " draw=<n>" (the fate draw t) when the write failed, so a persistence
- * oracle can replay the writes and check each draw against the seed.
+ * " draw=<n>" (the fate draw t) when the write failed, and each read has a
+ * line "read seq=<n> offset=<n>" right after its submit line, so a
+ * persistence oracle can replay the requests and check each draw against
+ * the seed.
  *
  * Host errors: a request that the host fails (a full host disk, a host EIO)
  * does not replay, also when the model drew a fault for it. With strict=on

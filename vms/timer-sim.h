@@ -54,8 +54,9 @@
  * deadline until the load ends), when a saved fire time has no APIC
  * deadline, or, with jitter-ns above 0, when the snapshot has no vms-timer
  * section. Only a run with the object saves the two sections. A snapshot
- * from a run with no object has neither, and its load is not refused: each
- * pending timer then holds its true deadline, never an earlier fire.
+ * from a run with no object has neither: with jitter-ns above 0, the check
+ * at the end of each load (vms_timer_load_check) fails it, and with jitter
+ * off it loads.
  *
  * Reseed: a set of "seed" (qom-set) while the VM is stopped after start
  * gives the seed of a search branch. Each pending timer then fires at the
@@ -127,5 +128,16 @@ void vms_timer_del(QEMUTimer *timer, uint32_t id);
  * reseed arms do not count. Always 0 with jitter off.
  */
 uint64_t vms_timer_arms(void);
+
+/* Starts a snapshot load (incoming migration or loadvm). */
+void vms_timer_load_begin(void);
+
+/*
+ * Ends a snapshot load whose sections all loaded. With jitter-ns above 0,
+ * fails unless the vms-timer-end section of this load passed, so the load
+ * of a snapshot from a run with no object fails before the guest runs. A
+ * postcopy load is not checked.
+ */
+bool vms_timer_load_check(Error **errp);
 
 #endif

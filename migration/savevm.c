@@ -71,6 +71,7 @@
 #include "yank_functions.h"
 #include "system/qtest.h"
 #include "options.h"
+#include "vms/timer-sim.h"
 
 const unsigned int postcopy_ram_discard_version;
 
@@ -3108,6 +3109,7 @@ int qemu_loadvm_state(QEMUFile *f, Error **errp)
 
     cpu_synchronize_all_pre_loadvm();
 
+    vms_timer_load_begin();
     ret = qemu_loadvm_state_main(f, mis, errp);
     qemu_event_set(&mis->main_thread_load_event);
 
@@ -3136,6 +3138,9 @@ int qemu_loadvm_state(QEMUFile *f, Error **errp)
                            ret);
             }
         }
+    }
+    if (ret == 0 && !vms_timer_load_check(errp)) {
+        ret = -EINVAL;
     }
     /*
      * Set this flag unconditionally so we'll catch further attempts to

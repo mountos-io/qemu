@@ -74,6 +74,8 @@ static VmsTimerModel wire;
 static bool loaded;
 static int32_t nload;
 static Error *load_err;
+/* Set when the vms-timer-end section of the current load passes. */
+static bool ended;
 static GSList *refs;
 static FILE *trace;
 static bool shut;
@@ -422,7 +424,24 @@ static bool end_post_load(void *opaque, int version_id, Error **errp)
     loaded = false;
     nload = 0;
     wire_clear();
+    ended = ok;
     return ok;
+}
+
+void vms_timer_load_begin(void)
+{
+    ended = false;
+}
+
+bool vms_timer_load_check(Error **errp)
+{
+    if (on() && !ended) {
+        error_setg(errp, "vms: vms-timer-model has seed %" PRIu64 " jitter-ns %"
+                   PRIu64 ", the snapshot is from a run with no "
+                   "vms-timer-model", model->start, model->jitter_ns);
+        return false;
+    }
+    return true;
 }
 
 static const VMStateDescription vmstate_pend = {

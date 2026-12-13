@@ -160,7 +160,10 @@
  * In a build with vms-test-hooks, VMS_AIO_SAVE_SKIP set writes no kept
  * requests, VMS_AIO_HOLD_ANY keeps the requests of any device,
  * VMS_AIO_READY_DELAY_MS=<n> marks the host part of each write finished n ms
- * of host time later, VMS_AIO_UNCOUNTED counts no fault as after a shutdown
+ * of host time later, VMS_AIO_HOLD_FIFO=<path> holds the host part of the
+ * first write until a byte comes on the FIFO at path (the trace gets "hook"
+ * lines at the hold, at the overlap wait, at the backend write and at the
+ * release), VMS_AIO_UNCOUNTED counts no fault as after a shutdown
  * request, VMS_AIO_REPORTED marks each deadline as reported at submit, and
  * VMS_AIO_SHUTDOWN_SEQ=<n> makes a guest shutdown request after the submit of
  * seq n and releases each kept request before the main loop takes it

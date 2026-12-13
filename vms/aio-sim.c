@@ -501,6 +501,25 @@ static bool overlap_unfinished(BlockBackend *blk, int64_t offset,
     return r;
 }
 
+#ifdef CONFIG_VMS_TEST_HOOKS
+/*
+ * Caller holds the lock. With VMS_AIO_HOLD_FIFO set, the trace line
+ * "hook <what> seq=<n>", with " on=<m>" when on is set.
+ */
+static void hold_line(const char *what, const Entry *e, const Entry *on)
+{
+    if (!getenv("VMS_AIO_HOLD_FIFO") || !trace_on()) {
+        return;
+    }
+    fprintf(trace, "hook %s seq=%" PRIu64, what, e->seq);
+    if (on) {
+        fprintf(trace, " on=%" PRIu64, on->seq);
+    }
+    fputc('\n', trace);
+    fflush(trace);
+}
+#endif
+
 /*
  * Caller holds the lock. The timer is made at first use: the settings are
  * read at startup, before the clocks exist.
@@ -1307,6 +1326,15 @@ void vms_aio_submit(void *acb, int64_t offset, int64_t bytes, int kind,
                     x->seq);
             fflush(trace);
         }
+#ifdef CONFIG_VMS_TEST_HOOKS
+        {
+            Entry *w = overlap_locked(blk, offset, bytes, kind, true);
+
+            if (w) {
+                hold_line("wait", e, w);
+            }
+        }
+#endif
         qemu_mutex_unlock(&lock);
 #ifdef CONFIG_VMS_TEST_HOOKS
         /* Negative test only: VMS_AIO_NEST_SUBMIT runs a submit in the wait. */
@@ -1400,6 +1428,64 @@ static void ready_late(void *opaque)
     timer_free(l->t);
     g_free(l);
 }
+
+typedef struct Hold {
+    Entry *e;
+    int fd;
+} Hold;
+
+static void hold_read(void *opaque)
+{
+    Hold *h = opaque;
+    char c;
+
+    if (read(h->fd, &c, 1) != 1) {
+        return;
+    }
+    aio_set_fd_handler(qemu_get_aio_context(), h->fd, NULL, NULL, NULL, NULL,
+                       NULL);
+    close(h->fd);
+    qemu_mutex_lock(&lock);
+    hold_line("unhold", h->e, NULL);
+    qemu_mutex_unlock(&lock);
+    qatomic_store_release(&h->e->ready, true);
+    aio_wait_kick();
+    g_free(h);
+}
+
+/*
+ * Negative test only: VMS_AIO_HOLD_FIFO=<path> holds the host completion of
+ * the first write until a byte comes on the FIFO at path. The handler is on
+ * the main AioContext, so the overlap wait of a submit sees the byte.
+ */
+static bool hold_start(Entry *e)
+{
+    static bool used;
+    const char *path = getenv("VMS_AIO_HOLD_FIFO");
+    Hold *h;
+    int fd;
+
+    if (!path || used || e->kind != VMS_AIO_WRITE) {
+        return false;
+    }
+    used = true;
+    /* Open for write too: the FIFO then always has a writer and no EOF. */
+    fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        error_report("vms: VMS_AIO_HOLD_FIFO '%s': %s", path, strerror(errno));
+        exit(1);
+    }
+    h = g_new0(Hold, 1);
+    h->e = e;
+    h->fd = fd;
+    e->delayed = true;
+    qemu_mutex_lock(&lock);
+    hold_line("hold", e, NULL);
+    qemu_mutex_unlock(&lock);
+    aio_set_fd_handler(qemu_get_aio_context(), fd, hold_read, NULL, NULL, NULL,
+                       h);
+    return true;
+}
 #endif
 
 bool vms_aio_hold(void *acb, int ret)
@@ -1428,6 +1514,9 @@ bool vms_aio_hold(void *acb, int ret)
     }
     qemu_mutex_unlock(&lock);
 #ifdef CONFIG_VMS_TEST_HOOKS
+    if (hold_start(e)) {
+        return true;
+    }
     /*
      * Negative test only: VMS_AIO_READY_DELAY_MS marks the host part of a
      * write finished that many ms of host time later.
@@ -1480,6 +1569,11 @@ int coroutine_fn vms_aio_write(void *acb, BlockBackend *blk, int64_t offset,
             fate = e->fate;
             draw = e->draw;
         }
+#ifdef CONFIG_VMS_TEST_HOOKS
+        if (e) {
+            hold_line("host", e, NULL);
+        }
+#endif
         qemu_mutex_unlock(&lock);
     }
     if (fate == FATE_KEPT) {

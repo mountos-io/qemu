@@ -250,8 +250,8 @@ static bool timer_post_load(void *opaque, int version_id, Error **errp)
 /*
  * Versions 1 (no start seed) and 2 (no arm count) are refused. A priority
  * above the APIC priority puts this section before the APICs in the stream,
- * so the APIC load draws with the loaded seed. MIG_PRI_APIC + 1 is the GICv3 ITS
- * priority, which no x86 device uses.
+ * so the APIC load draws with the loaded seed. MIG_PRI_APIC + 1 is the GICv3
+ * ITS priority, which no x86 device uses.
  */
 QEMU_BUILD_BUG_ON(MIG_PRI_APIC + 1 > MIG_PRI_MAX);
 static const VMStateDescription vmstate_timer = {

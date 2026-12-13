@@ -37,8 +37,9 @@
  * Snapshot: the draw is a pure function, so it has no draw state. Section
  * "vms-timer" (version 3) holds the start seed, the seed in use, jitter-ns
  * and the guest arm count. A load refuses versions 1 and 2, and fails
- * unless the start seed and jitter-ns are those of the command line. The seed in use then applies, so a cut taken after a
- * reseed loads and runs with the seed of its branch. The section priority is
+ * unless the start seed and jitter-ns are those of the command line. The
+ * seed in use then applies, so a cut taken after a reseed loads and runs
+ * with the seed of its branch. The section priority is
  * above the APIC priority, so the section loads before the APICs in each
  * registration order, and the APIC load arms the timer from the saved true
  * deadline with the draw of that seed.

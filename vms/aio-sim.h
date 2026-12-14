@@ -96,9 +96,13 @@
  * VMS_AIO_OTHER) at the end of that line. Each write also has a line
  * "write seq=<n> offset=<n> fua=<0|1>" right after its submit line, with
  * " draw=<n>" (the fate draw t) when the write failed, and each read has a
- * line "read seq=<n> offset=<n>" right after its submit line, so a
- * persistence oracle can replay the requests and check each draw against
- * the seed.
+ * line "read seq=<n> offset=<n>" right after its submit line. Each request
+ * of kind VMS_AIO_OTHER has a line "other seq=<n> offset=<n>" right after
+ * its submit line: for a discard, offset is its disk offset; for an ioctl,
+ * offset is the ioctl request number and bytes is 0. An other request has
+ * no fault draw; with jitter-ns set, its jitter draw uses this offset in
+ * its key. So a persistence oracle can replay the requests and check each
+ * draw against the seed.
  *
  * Host errors: a request that the host fails (a full host disk, a host EIO)
  * does not replay, also when the model drew a fault for it. With strict=on
@@ -229,7 +233,8 @@
 /*
  * Registers a request before it starts. Call it from the issuing thread.
  * kind is VMS_AIO_READ, VMS_AIO_WRITE, VMS_AIO_FLUSH or VMS_AIO_OTHER
- * (discard, ioctl). fua: a write that is durable at its completion.
+ * (a discard, or an ioctl with offset the request number). fua: a write
+ * that is durable at its completion.
  */
 void vms_aio_submit(void *acb, int64_t offset, int64_t bytes, int kind,
                     bool fua, BlockBackend *blk,

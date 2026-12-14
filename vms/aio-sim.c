@@ -1395,6 +1395,9 @@ void vms_aio_submit(void *acb, int64_t offset, int64_t bytes, int kind,
         } else if (kind == VMS_AIO_READ) {
             fprintf(trace, "read seq=%" PRIu64 " offset=%" PRId64 "\n", e->seq,
                     offset);
+        } else if (kind == VMS_AIO_OTHER) {
+            fprintf(trace, "other seq=%" PRIu64 " offset=%" PRId64 "\n",
+                    e->seq, offset);
         }
         fflush(trace);
     }

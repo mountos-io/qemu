@@ -17,6 +17,7 @@
 #include "hw/core/qdev.h"
 #include "hw/core/cpu.h"
 #include "system/runstate.h"
+#include "hw/virtio/virtio.h"
 #include "migration/vmstate.h"
 #include "migration/qemu-file-types.h"
 #include "vms/aio-sim.h"
@@ -46,6 +47,8 @@ enum {
     /* Per-slice limits keep DONE well inside its u32 length. */
     MAX_SLICE_FRAMES = 4096,
     MAX_SLICE_BYTES = 16 * 1024 * 1024,
+    /* Frames that wait for the NIC: one full receive ring of the largest size. */
+    MAX_NIC_FRAMES = VIRTQUEUE_MAX_SIZE,
 };
 
 typedef struct Rx {
@@ -93,6 +96,8 @@ static int64_t snap_at;
 static Notifier shutdown_note;
 /* Frames the NIC queued because it could not take them, in queue order. */
 static GQueue nic_queue = G_QUEUE_INIT;
+/* Frames dropped because nic_queue was full, since the start of the run. */
+static uint64_t rx_dropped;
 
 /* A virtio-net tx timer kept while the VM is stopped. */
 typedef struct Park {
@@ -426,10 +431,23 @@ static void rx_sent(NetClientState *nc, ssize_t ret)
 /*
  * Gives a frame to the NIC. When the NIC cannot take it now, the net layer
  * queues it and the frame stays in nic_queue until rx_sent, so a snapshot
- * can carry it.
+ * can carry it. A frame over the limit of the queue drops. The queue changes
+ * only at guest instructions and timers of the virtual clock, so the same
+ * frames drop in every run.
  */
 static void rx_give(Rx *r)
 {
+    if (g_queue_get_length(&nic_queue) >= MAX_NIC_FRAMES) {
+        rx_dropped++;
+        if (trace) {
+            fprintf(trace, "rx-drop t=%" PRId64 " src=%u seq=%" PRIu64
+                    " len=%u dropped=%" PRIu64 "\n", r->t, r->src_vm,
+                    r->src_seq, r->len, rx_dropped);
+            fflush(trace);
+        }
+        g_free(r);
+        return;
+    }
     if (qemu_send_packet_async(port_nc, r->buf, r->len, rx_sent)) {
         g_free(r);
     } else {
@@ -713,7 +731,9 @@ int64_t vms_net_tx_resume(DeviceState *dev, int queue, int64_t dflt)
 /*
  * Snapshot record: vm u32 and hub u32 of the link, parks count u32, then per
  * park device path (u32 length and bytes), queue u32, expire u64; then NIC
- * queue count u32, then per frame len u32 and bytes; then the frames sent
+ * queue count u32, then per frame len u32 and bytes; then u8 1 when the NIC
+ * takes no frame until it has new buffers (receive_disabled) and the dropped
+ * frame count u64; then the frames sent
  * after the last DONE: count u32, bytes u32 and the tx_buf bytes. The link
  * counters are not in it: the controller gives them back in RESTORE.
  */
@@ -739,6 +759,9 @@ static bool state_save(QEMUFile *f, void *pv, size_t size,
         qemu_put_be32(f, r->len);
         qemu_put_buffer(f, r->buf, r->len);
     }
+    qemu_put_byte(f, port_nc && port_nc->peer &&
+                  port_nc->peer->receive_disabled);
+    qemu_put_be64(f, rx_dropped);
     qemu_put_be32(f, tx_count);
     qemu_put_be32(f, tx_buf->len);
     qemu_put_buffer(f, tx_buf->data, tx_buf->len);
@@ -757,6 +780,7 @@ static bool state_load(QEMUFile *f, void *pv, size_t size,
     uint32_t snap_vm = qemu_get_be32(f);
     uint32_t snap_hub = qemu_get_be32(f);
     uint32_t n;
+    bool disabled;
 
     /* The controller keys the link state by vm and hub. */
     if (snap_vm != vm_id || snap_hub != (uint32_t)hub) {
@@ -782,6 +806,10 @@ static bool state_load(QEMUFile *f, void *pv, size_t size,
         parks = g_list_append(parks, p);
     }
     n = qemu_get_be32(f);
+    if (n > MAX_NIC_FRAMES || (n && (!port_nc || !port_nc->peer))) {
+        error_setg(errp, "vms: %u NIC frames in snapshot", n);
+        return false;
+    }
     for (uint32_t i = 0; i < n; i++) {
         uint32_t len = qemu_get_be32(f);
         Rx *r;
@@ -795,6 +823,11 @@ static bool state_load(QEMUFile *f, void *pv, size_t size,
         qemu_get_buffer(f, r->buf, len);
         rx_give(r);
     }
+    disabled = qemu_get_byte(f);
+    if (port_nc && port_nc->peer) {
+        port_nc->peer->receive_disabled = disabled;
+    }
+    rx_dropped = qemu_get_be64(f);
     tx_count = qemu_get_be32(f);
     n = qemu_get_be32(f);
     if (tx_count > MAX_SLICE_FRAMES || n > MAX_SLICE_BYTES ||
@@ -822,8 +855,8 @@ static const VMStateInfo state_info = {
 
 static const VMStateDescription vmstate_net = {
     .name = "vms-net",
-    .version_id = 3,
-    .minimum_version_id = 3,
+    .version_id = 4,
+    .minimum_version_id = 4,
     .fields = (const VMStateField[]) {
         {
             .name = "state",
@@ -1009,6 +1042,11 @@ type_init(register_types);
 bool vms_net_owns(int hub_id)
 {
     return enabled && hub_id == hub;
+}
+
+bool vms_net_keeps(NetClientState *nc)
+{
+    return port_nc && (nc == port_nc || nc == port_nc->peer) && !current_cpu;
 }
 
 void vms_net_attach(int hub_id, NetClientState *port)

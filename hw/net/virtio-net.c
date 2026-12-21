@@ -425,7 +425,7 @@ static int virtio_net_set_status(struct VirtIODevice *vdev, uint8_t status)
         queue_started =
             virtio_net_started(n, queue_status) && !n->vhost_started;
 
-        if (queue_started) {
+        if (queue_started && !vms_net_keeps(ncs)) {
             qemu_flush_queued_packets(ncs);
         }
 

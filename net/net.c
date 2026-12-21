@@ -58,6 +58,7 @@
 #include "qapi/string-output-visitor.h"
 #include "qapi/qobject-input-visitor.h"
 #include "standard-headers/linux/virtio_net.h"
+#include "vms/net-sim.h"
 
 /* Net bridge is currently not supported for W32. */
 #if !defined(_WIN32)
@@ -1720,6 +1721,9 @@ static void net_vm_change_state_handler(void *opaque, bool running,
     NetClientState *tmp;
 
     QTAILQ_FOREACH_SAFE(nc, &net_clients, next, tmp) {
+        if (vms_net_keeps(nc)) {
+            continue;
+        }
         if (running) {
             /* Flush queued packets and wake up backends. */
             if (nc->peer && qemu_can_send_packet(nc)) {

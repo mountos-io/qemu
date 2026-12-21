@@ -54,8 +54,16 @@
  *     frames sent before the poweroff reach the controller. From the request
  *     on, the link drops frames in both directions.
  *
- * Snapshot: section "vms-net" holds the virtio-net tx timers kept at the stop,
- * the frames queued in the NIC and the frames sent after the last DONE.
+ * NIC queue: a frame that finds no receive buffer waits for the NIC, as
+ * upstream. At most 1024 frames wait, a full receive ring of the largest size
+ * that virtio-net can have, so a guest that takes no frames holds a bounded
+ * memory. A frame over that drops with a trace line
+ * "rx-drop t=<ns> src=<vm> seq=<n> len=<n> dropped=<count since the start>".
+ *
+ * Snapshot: section "vms-net" (version 4) holds the virtio-net tx timers kept
+ * at the stop, the frames queued in the NIC, the state "takes no frame until
+ * it has new buffers" of the NIC, the count of dropped frames and the frames
+ * sent after the last DONE. A load of another version fails.
  * Pending controller frames and the link counters stay with the controller.
  *
  * Rules: virtio-net needs ioeventfd=off and tx=timer, so that all sends and
@@ -86,6 +94,15 @@ bool vms_net_owns(int hub_id);
 
 /* Called for each new hub port. Connects to the controller for the owned hub. */
 void vms_net_attach(int hub_id, NetClientState *port);
+
+/*
+ * True in the main thread for the port of the owned hub and its NIC: a stop or
+ * a start of the VM must not flush or purge the frames that wait for the NIC.
+ * The upstream flush at a stop drops them, and the one at a start delivers
+ * them before the guest asks for frames, so a cut would change what the guest
+ * gets. A status write of the guest comes from a vCPU and flushes as upstream.
+ */
+bool vms_net_keeps(NetClientState *nc);
 
 /* Keeps a frame the guest sent until the next slice end. Returns its size. */
 ssize_t vms_net_tx(const struct iovec *iov, int iovcnt);

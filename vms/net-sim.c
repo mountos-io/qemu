@@ -23,6 +23,7 @@
 #include "vms/icount-sim.h"
 #include "vms/net-sim.h"
 #include "vms/timer-sim.h"
+#include "vms/vring-sim.h"
 
 enum {
     MSG_HELLO = 1,
@@ -961,6 +962,7 @@ static void link_complete(UserCreatable *uc, Error **errp)
     timeout_ms = o->timeout_ms;
     enabled = true;
     vmstate_register(NULL, 0, &vmstate_net, &enabled);
+    vms_vring_register();
     qemu_add_vm_change_state_handler(state_change, NULL);
 }
 

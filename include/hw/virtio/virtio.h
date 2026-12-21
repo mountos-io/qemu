@@ -552,6 +552,10 @@ void virtio_queue_set_last_avail_idx(VirtIODevice *vdev, int n,
                                      unsigned int idx);
 void virtio_queue_restore_last_avail_idx(VirtIODevice *vdev, int n);
 void virtio_queue_invalidate_signalled_used(VirtIODevice *vdev, int n);
+/* The used index at the last interrupt decision; the result is its validity. */
+bool virtio_queue_get_signalled_used(VirtIODevice *vdev, int n, uint16_t *used);
+void virtio_queue_set_signalled_used(VirtIODevice *vdev, int n, uint16_t used,
+                                     bool valid);
 void virtio_queue_update_used_idx(VirtIODevice *vdev, int n);
 VirtQueue *virtio_get_queue(VirtIODevice *vdev, int n);
 uint16_t virtio_get_queue_index(VirtQueue *vq);

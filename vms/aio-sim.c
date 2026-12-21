@@ -38,6 +38,7 @@
 #include "hw/virtio/virtio-access.h"
 #include "standard-headers/linux/virtio_blk.h"
 #include "vms/aio-sim.h"
+#include "vms/vring-sim.h"
 
 /* Settings of the vms-aio-model object. */
 typedef struct VmsAioModel {
@@ -2632,6 +2633,7 @@ static void model_complete(UserCreatable *uc, Error **errp)
         crash_file = o->crash_file;
     }
     model = &o->s;
+    vms_vring_register();
     vmstate_register(NULL, 0, &vmstate_aio, model);
     qemu_register_shutdown_notifier(&shutdown_notifier);
     if (trace) {

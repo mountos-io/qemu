@@ -4009,6 +4009,19 @@ void virtio_queue_invalidate_signalled_used(VirtIODevice *vdev, int n)
     vdev->vq[n].signalled_used_valid = false;
 }
 
+bool virtio_queue_get_signalled_used(VirtIODevice *vdev, int n, uint16_t *used)
+{
+    *used = vdev->vq[n].signalled_used;
+    return vdev->vq[n].signalled_used_valid;
+}
+
+void virtio_queue_set_signalled_used(VirtIODevice *vdev, int n, uint16_t used,
+                                     bool valid)
+{
+    vdev->vq[n].signalled_used = used;
+    vdev->vq[n].signalled_used_valid = valid;
+}
+
 VirtQueue *virtio_get_queue(VirtIODevice *vdev, int n)
 {
     return vdev->vq + n;

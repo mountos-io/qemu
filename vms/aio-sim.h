@@ -26,11 +26,24 @@
  *
  * Overlap: a request that overlaps a kept request of the same backend, when
  * one of the two is not a read, waits at submit until the host has finished
- * the kept one. So the host runs overlapping requests in submit order, and
- * the data does not depend on host thread timing. The trace line "overlap"
- * names both requests. Such a request also completes no earlier than the
- * kept requests it overlaps, so at a cut each request over a kept write is
- * kept too.
+ * the kept one. So the host runs overlapping requests in submit order. The
+ * trace line "overlap" names both requests. Such a request also completes no
+ * earlier than the kept requests it overlaps, so at a cut each request over a
+ * kept write is kept too.
+ *
+ * Data: a kept write copies its data at the submit into a private buffer that
+ * lives until the last host write of the request ends. So a store of the guest
+ * to the buffer of a write in flight does not reach the image, and the image
+ * does not depend on host thread timing. The copies are at most undo-max-mib
+ * MiB, or one write when it is larger alone: a submit over that waits for the
+ * host, and the virtual clock does not move in the wait.
+ * Not modelled: the host puts the data of a read into guest memory when the
+ * host read ends, which is before the completion in virtual time. A guest that
+ * looks at the buffer of a read before its completion sees host timing.
+ *
+ * Drain and host part: a write waits at most once while its backend is
+ * drained, at the start of its host part. Then its undo read and all its host
+ * writes run with no more wait, and a drain waits for them.
  *
  * Draws: all values below are u64, and each sum and product wraps mod 2^64.
  * x >> k is a logical shift. mix(x) is:
@@ -240,7 +253,10 @@ void vms_aio_submit(void *acb, int64_t offset, int64_t bytes, int kind,
                     bool fua, BlockBackend *blk,
                     void (*cb)(void *opaque, int ret), void *opaque);
 
-/* The host write of the block backend, called inside its in-flight count. */
+/*
+ * The host write of the block backend, called inside its in-flight count and,
+ * for a kept write, between blk_co_start_counted and blk_end_counted.
+ */
 typedef int coroutine_fn VmsAioWriteFn(BlockBackend *blk, int64_t offset,
                                        int64_t bytes, QEMUIOVector *qiov,
                                        size_t qiov_offset,
@@ -249,7 +265,9 @@ typedef int coroutine_fn VmsAioWriteFn(BlockBackend *blk, int64_t offset,
 /*
  * Does the host part of the write acb with wr: "bytes" bytes of qiov (or
  * none, for a zero write) at offset of blk. A failed write of the model
- * writes only the units that its fate keeps. Gives the first error.
+ * writes only the units that its fate keeps, one call of wr for each run of
+ * them. Gives the first error. Call it right after the submit: it copies qiov
+ * before its first yield.
  */
 int coroutine_fn vms_aio_write(void *acb, BlockBackend *blk, int64_t offset,
                                int64_t bytes, QEMUIOVector *qiov,

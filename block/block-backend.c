@@ -1546,6 +1546,17 @@ void blk_end_request(BlockBackend *blk)
     blk_dec_in_flight(blk);
 }
 
+void coroutine_fn blk_co_start_counted(BlockBackend *blk)
+{
+    blk_wait_while_drained(blk, 0);
+    qatomic_inc(&blk->start_request_count);
+}
+
+void blk_end_counted(BlockBackend *blk)
+{
+    qatomic_dec(&blk->start_request_count);
+}
+
 static void error_callback_bh(void *opaque)
 {
     struct BlockBackendAIOCB *acb = opaque;

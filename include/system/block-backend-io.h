@@ -73,6 +73,9 @@ void blk_inc_in_flight(BlockBackend *blk);
 void blk_dec_in_flight(BlockBackend *blk);
 void coroutine_fn blk_co_start_request(BlockBackend *blk);
 void blk_end_request(BlockBackend *blk);
+/* The same pair for a caller that holds an in-flight count already. */
+void coroutine_fn blk_co_start_counted(BlockBackend *blk);
+void blk_end_counted(BlockBackend *blk);
 
 bool coroutine_fn GRAPH_RDLOCK blk_co_is_inserted(BlockBackend *blk);
 bool co_wrapper_mixed_bdrv_rdlock blk_is_inserted(BlockBackend *blk);

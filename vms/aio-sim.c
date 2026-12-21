@@ -10,6 +10,7 @@
 #include "qemu/bswap.h"
 #include "qemu/timer.h"
 #include "qemu/main-loop.h"
+#include "qemu/memalign.h"
 #include "qemu/thread.h"
 #include "qemu/atomic.h"
 #include "qemu/module.h"
@@ -190,6 +191,8 @@ static char *crash_file;
 /* Undo bytes of the kept writes and of the dirty writes. */
 static uint64_t undo_total;
 static uint64_t dirty_total;
+/* Bytes of the private copies of write data (vms_aio_write). */
+static uint64_t copy_total;
 /* Bytes of the dirty writes behind a failed flush. */
 static uint64_t stuck_total;
 /*
@@ -501,6 +504,17 @@ static bool overlap_unfinished(BlockBackend *blk, int64_t offset,
     return r;
 }
 
+/* True while a copy of "bytes" more bytes of write data is over the limit. */
+static bool copy_full(int64_t bytes)
+{
+    uint64_t held;
+
+    qemu_mutex_lock(&lock);
+    held = copy_total;
+    qemu_mutex_unlock(&lock);
+    return held && held + bytes > model->undo_max_mib * MiB;
+}
+
 #ifdef CONFIG_VMS_TEST_HOOKS
 /*
  * Caller holds the lock. With VMS_AIO_HOLD_FIFO set, the trace line
@@ -803,38 +817,40 @@ static void dirty_free_covered_locked(BlockBackend *blk)
 }
 
 /*
- * The next run of bytes of the write e, at or after *pos from its offset,
+ * The next run of a write of "bytes" bytes at offset, at or after *pos,
  * that the write changed on the image: all bytes for a kept fate, none for a
- * lost fate, each run of the units that torn_keeps keeps for a torn fate (the
- * units of vms_aio_write). Sets *pos and *end to the run; false when no run
- * is left. Only these bytes can be new at a crash: a record of other bytes
- * would keep the undo of an older write from them.
+ * lost fate, each run of the units that torn_keeps keeps for a torn fate of
+ * the given draw. Sets *pos and *end to the run; false when no run is left.
+ * The host part of a write writes these runs. Only these bytes can be new at a
+ * crash: a record of other bytes would keep the undo of an older write from
+ * them.
  */
-static bool written_run(const Entry *e, int64_t *pos, int64_t *end)
+static bool written_run(int64_t offset, int64_t bytes, int fate, uint64_t draw,
+                        int64_t *pos, int64_t *end)
 {
     int64_t u = model->atomic_bytes;
-    int64_t base = e->offset / u, n, j;
+    int64_t base = offset / u, n, j;
 
-    if (*pos >= e->bytes || e->fate == FATE_LOST) {
+    if (*pos >= bytes || fate == FATE_LOST) {
         return false;
     }
-    if (e->fate == FATE_KEPT) {
-        *end = e->bytes;
+    if (fate == FATE_KEPT) {
+        *end = bytes;
         return true;
     }
-    n = units_of(e->offset, e->bytes);
-    j = (e->offset + *pos) / u - base;
-    while (j < n && !torn_keeps(e->draw, j, n)) {
+    n = units_of(offset, bytes);
+    j = (offset + *pos) / u - base;
+    while (j < n && !torn_keeps(draw, j, n)) {
         j++;
     }
     if (j == n) {
         return false;
     }
-    *pos = MAX(*pos, (base + j) * u - e->offset);
-    while (j < n && torn_keeps(e->draw, j, n)) {
+    *pos = MAX(*pos, (base + j) * u - offset);
+    while (j < n && torn_keeps(draw, j, n)) {
         j++;
     }
-    *end = MIN(e->bytes, (base + j) * u - e->offset);
+    *end = MIN(bytes, (base + j) * u - offset);
     return true;
 }
 
@@ -852,7 +868,8 @@ static void dirty_add_locked(Entry *e)
     bool fua = e->fua && e->ret == 0, durable = false;
 
     ++released;
-    for (pos = 0; written_run(e, &pos, &end); pos = end) {
+    for (pos = 0; written_run(e->offset, e->bytes, e->fate, e->draw, &pos,
+                              &end); pos = end) {
         Dirty *d;
 
         if (fua && (!g_hash_table_contains(dirty_count, e->blk) ||
@@ -1351,6 +1368,15 @@ void vms_aio_submit(void *acb, int64_t offset, int64_t bytes, int kind,
                                                          kind));
         qemu_mutex_lock(&lock);
     }
+    if (kind == VMS_AIO_WRITE && bytes > 0) {
+        /*
+         * The host part copies the data. The wait is host time only: the
+         * virtual clock does not move in a submit.
+         */
+        qemu_mutex_unlock(&lock);
+        AIO_WAIT_WHILE_UNLOCKED(NULL, copy_full(bytes));
+        qemu_mutex_lock(&lock);
+    }
     if (crash_file && kind == VMS_AIO_WRITE && bytes > 0) {
         if (bytes > model->undo_max_mib * MiB - undo_total) {
             g_autofree char *limit = g_strdup_printf(
@@ -1550,53 +1576,76 @@ int coroutine_fn vms_aio_write(void *acb, BlockBackend *blk, int64_t offset,
 {
     Entry *e = NULL;
     g_autofree uint8_t *undo = NULL;
-    bool due;
+    QEMUIOVector local;
+    uint8_t *copy = NULL;
+    bool due = false;
     int fate = FATE_KEPT;
     uint64_t draw = 0;
-    int64_t u, n, j, pos, end;
+    int64_t pos, end;
     int ret = 0, r;
 
     if (model) {
         qemu_mutex_lock(&lock);
         e = g_hash_table_lookup(table, acb);
         due = e && e->undo_due;
-        qemu_mutex_unlock(&lock);
-        if (due) {
-            undo = undo_read(blk, offset, bytes);
+        if (e && qiov) {
+            copy_total += bytes;
         }
-        qemu_mutex_lock(&lock);
-        /* A cancel frees an entry that is not ready: look it up again. */
-        e = g_hash_table_lookup(table, acb);
-        if (e && due) {
-            e->undo = g_steal_pointer(&undo);
-            e->undo_due = false;
-        }
-        if (e && e->fault && e->kind == VMS_AIO_WRITE) {
-            fate = e->fate;
-            draw = e->draw;
-        }
-#ifdef CONFIG_VMS_TEST_HOOKS
-        if (e) {
-            hold_line("host", e, NULL);
-        }
-#endif
         qemu_mutex_unlock(&lock);
     }
-    if (fate == FATE_KEPT) {
+    if (!e) {
         return wr(blk, offset, bytes, qiov, 0, flags);
     }
-    if (fate == FATE_LOST) {
-        return 0;
+    if (qiov) {
+        /* Before the first yield, so the guest has not run since the submit. */
+        copy = blk_blockalign(blk, bytes);
+        qemu_iovec_to_buf(qiov, 0, copy, bytes);
+        qemu_iovec_init_buf(&local, copy, bytes);
+        qiov = &local;
+        flags &= ~BDRV_REQ_REGISTERED_BUF;
     }
-    /* Torn: write each run of units that keeps the new bytes. */
-    u = model->atomic_bytes;
-    n = units_of(offset, bytes);
-    for (j = 0, pos = 0; j < n; j++, pos = end) {
-        end = MIN(bytes, (offset / u + j + 1) * u - offset);
-        if (torn_keeps(draw, j, n)) {
+    /*
+     * A drain that starts from here on waits for the whole host part: a write
+     * that queued in the drain would never get ready for the release in it.
+     */
+    blk_co_start_counted(blk);
+    flags |= BDRV_REQ_NO_QUEUE;
+    if (due) {
+        undo = undo_read(blk, offset, bytes);
+    }
+    qemu_mutex_lock(&lock);
+    /* A cancel frees an entry that is not ready: look it up again. */
+    e = g_hash_table_lookup(table, acb);
+    if (e && due) {
+        e->undo = g_steal_pointer(&undo);
+        e->undo_due = false;
+    }
+    if (e && e->fault) {
+        fate = e->fate;
+        draw = e->draw;
+    }
+#ifdef CONFIG_VMS_TEST_HOOKS
+    if (e) {
+        hold_line("host", e, NULL);
+    }
+#endif
+    qemu_mutex_unlock(&lock);
+    if (fate == FATE_KEPT) {
+        ret = wr(blk, offset, bytes, qiov, 0, flags);
+    } else {
+        for (pos = 0; written_run(offset, bytes, fate, draw, &pos, &end);
+             pos = end) {
             r = wr(blk, offset + pos, end - pos, qiov, qiov ? pos : 0, flags);
             ret = ret ? ret : r;
         }
+    }
+    blk_end_counted(blk);
+    if (copy) {
+        qemu_vfree(copy);
+        qemu_mutex_lock(&lock);
+        copy_total -= bytes;
+        qemu_mutex_unlock(&lock);
+        aio_wait_kick();
     }
     return ret;
 }
@@ -1906,7 +1955,8 @@ static GByteArray *crash_bytes(void)
         Entry *e = l->data;
         int64_t pos, end;
 
-        for (pos = 0; e->undo && written_run(e, &pos, &end); pos = end) {
+        for (pos = 0; e->undo && written_run(e->offset, e->bytes, e->fate,
+                                            e->draw, &pos, &end); pos = end) {
             crash_put(b, e->seq, e->offset + pos, end - pos, 0,
                       e->undo + pos);
             n++;

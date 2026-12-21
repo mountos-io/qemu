@@ -90,6 +90,8 @@ static int64_t slice_wall_start;
 static int64_t slice_wall_max;
 static bool barrier_wait;
 static bool stopped;
+/* A new slice opened at this start: start_late orders its barrier. */
+static bool opened;
 /* A SNAP stopped the VM at this slice end; SNAPPED goes out at the stop. */
 static bool snapping;
 static int64_t snap_at;
@@ -645,14 +647,32 @@ static void state_change(void *opaque, bool running, RunState state)
         int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 
         restore_pending = false;
+        opened = true;
         check_until(until, now, "the restored clock ");
         check_frame(go_min_t, now, "the restored clock ");
     }
     if (running && stopped && !gone) {
         stopped = false;
+        opened = true;
         read_go();
         arm_rx();
         timer_mod_ns(barrier, until);
+    }
+}
+
+/*
+ * Runs after the devices at a start. Timers of one expire time fire in the
+ * order of their arm. With no stop, each timer that a device holds at the start
+ * of a slice was armed before the barrier of that slice. A device arms its kept
+ * timers again at a start (and at a load), so the barrier goes behind them here.
+ */
+static void start_late(void *opaque, bool running, RunState state)
+{
+    if (running && opened) {
+        opened = false;
+        if (!gone) {
+            timer_mod_ns(barrier, until);
+        }
     }
 }
 
@@ -997,6 +1017,7 @@ static void link_complete(UserCreatable *uc, Error **errp)
     vmstate_register(NULL, 0, &vmstate_net, &enabled);
     vms_vring_register();
     qemu_add_vm_change_state_handler(state_change, NULL);
+    qemu_add_vm_change_state_handler_prio(start_late, NULL, INT_MAX);
 }
 
 static bool link_prepare_delete(UserCreatable *uc, Error **errp)

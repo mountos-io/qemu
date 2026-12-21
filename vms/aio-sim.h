@@ -170,11 +170,13 @@
  * now; with strict=on it ends QEMU with status VMS_AIO_EXIT_STRICT. The trace
  * marks each release before the deadline with "early=<reason>".
  *
- * Snapshot: section "vms-aio" (version 12) holds the model settings (with the
+ * Snapshot: section "vms-aio" (version 13) holds the model settings (with the
  * fault rates), next_seq, the fault count, the draw key counts per device
- * id, the kept requests with their deadlines and the unflushed writes, so a
- * restored VM completes them at the same virtual times, draws the same faults
- * and jitters, and a later cut keeps them. A load under other model settings
+ * id, the kept requests with their deadlines, the unflushed writes and the
+ * write cache mode of each virtio-blk disk, so a restored VM completes them at
+ * the same virtual times, draws the same faults and jitters, a later cut keeps
+ * them, and a write of a guest that turned the write cache off stays durable
+ * at its completion. A load under other model settings or of another version
  * fails.
  * In a build with vms-test-hooks, VMS_AIO_SAVE_SKIP set writes no kept
  * requests, VMS_AIO_HOLD_ANY keeps the requests of any device,

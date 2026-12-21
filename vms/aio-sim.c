@@ -1819,8 +1819,9 @@ static void put_str(QEMUFile *f, const char *p)
  * ret u32 (the host result), undo length u64 (0 or bytes) and the undo
  * bytes. Then the unflushed writes: count u32, per
  * write device path, seq u64, rel u64, offset u64, bytes u64, durable u8, stuck
- * u8 and the undo bytes. A load counts each restored fault: the saved
- * fault_total holds it.
+ * u8 and the undo bytes. Then the write cache modes: count u32, per virtio-blk
+ * disk device path and mode u8 (1: on). A load counts each restored fault: the
+ * saved fault_total holds it.
  * Only virtio-blk requests without merging (request-merging=off) on a split
  * ring are supported. Save fails for any other request, for a request that
  * no vCPU submitted (HMP qemu-io), or for a request the host has not
@@ -1996,6 +1997,36 @@ static void fault_keys_save(QEMUFile *f)
     }
 }
 
+/* True when blk is the disk of a virtio-blk device. */
+static bool is_virtio_blk(BlockBackend *blk)
+{
+    DeviceState *dev = blk_get_attached_dev(blk);
+
+    return dev && object_dynamic_cast(OBJECT(dev), TYPE_VIRTIO_BLK);
+}
+
+/*
+ * The write cache mode of each virtio-blk disk. The guest can change it in the
+ * device config, and the virtio-blk section does not carry it.
+ */
+static void wce_save(QEMUFile *f)
+{
+    uint32_t n = 0;
+
+    for (BlockBackend *b = blk_all_next(NULL); b; b = blk_all_next(b)) {
+        n += is_virtio_blk(b);
+    }
+    qemu_put_be32(f, n);
+    for (BlockBackend *b = blk_all_next(NULL); b; b = blk_all_next(b)) {
+        if (is_virtio_blk(b)) {
+            g_autofree char *path = blk_path(b);
+
+            put_str(f, path);
+            qemu_put_byte(f, blk_enable_write_cache(b));
+        }
+    }
+}
+
 static bool queue_save(QEMUFile *f, void *pv, size_t size,
                        const VMStateField *field, JSONWriter *vmdesc,
                        Error **errp)
@@ -2061,6 +2092,7 @@ static bool queue_save(QEMUFile *f, void *pv, size_t size,
     steps = scan_steps;
 #endif
     qemu_mutex_unlock(&lock);
+    wce_save(f);
     /* The file write can be slow: it runs without the lock. */
 #ifdef CONFIG_VMS_TEST_HOOKS
     /* Negative test only: VMS_AIO_CRASH_LOCK_CHECK fails a write under lock. */
@@ -2150,6 +2182,35 @@ static bool dirty_load_locked(QEMUFile *f, Error **errp)
         qemu_get_buffer(f, d->undo, bytes);
         undo_total += bytes;
         dirty_push_locked(d);
+    }
+    return true;
+}
+
+/*
+ * Sets the write cache mode of each virtio-blk disk. No later step of the load
+ * or the start changes it: virtio-blk sets it at a reset, and at a status
+ * write of a guest without VIRTIO_BLK_F_CONFIG_WCE, which cannot change it.
+ */
+static bool wce_load(QEMUFile *f, Error **errp)
+{
+    uint32_t n = qemu_get_be32(f);
+
+    for (uint32_t i = 0; i < n; i++) {
+        g_autofree char *path = get_path(f, errp);
+        uint8_t wce;
+        Object *obj;
+
+        if (!path) {
+            return false;
+        }
+        wce = qemu_get_byte(f);
+        obj = object_resolve_path_type(path, TYPE_VIRTIO_BLK, NULL);
+        if (!obj || wce > 1) {
+            error_setg(errp, "vms: write cache mode %u of '%s' in snapshot",
+                       wce, path);
+            return false;
+        }
+        blk_set_enable_write_cache(VIRTIO_BLK(obj)->blk, wce);
     }
     return true;
 }
@@ -2332,6 +2393,9 @@ fail:
     }
     arm_locked();
     qemu_mutex_unlock(&lock);
+    if (!wce_load(f, errp)) {
+        return false;
+    }
     if (trace_on()) {
         fprintf(trace, "load next_seq=%" PRIu64 " kept=%u\n", next_seq, n);
         fflush(trace);
@@ -2347,8 +2411,8 @@ static const VMStateInfo queue_info = {
 
 static const VMStateDescription vmstate_aio = {
     .name = "vms-aio",
-    .version_id = 12,
-    .minimum_version_id = 12,
+    .version_id = 13,
+    .minimum_version_id = 13,
     .fields = (const VMStateField[]) {
         {
             .name = "queue",

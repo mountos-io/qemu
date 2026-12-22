@@ -26,10 +26,12 @@
  *
  * Overlap: a request that overlaps a kept request of the same backend, when
  * one of the two is not a read, waits at submit until the host has finished
- * the kept one. So the host runs overlapping requests in submit order. The
- * trace line "overlap" names both requests. Such a request also completes no
- * earlier than the kept requests it overlaps, so at a cut each request over a
- * kept write is kept too.
+ * the kept one. So the host runs overlapping requests in submit order. Its
+ * deadline is the later of its own deadline and the deadlines of all kept
+ * requests it overlaps, so at a cut each request over a kept write is kept
+ * too. The trace line "overlap" comes directly before its submit line: on=
+ * names the overlapped request with the least deadline, then the least seq. A
+ * request of 0 bytes (a flush) overlaps nothing.
  *
  * Data: a kept write copies its data at the submit into a private buffer that
  * lives until the last host write of the request ends. So a store of the guest

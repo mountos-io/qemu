@@ -37,6 +37,10 @@
  * does not depend on host thread timing. The copies are at most undo-max-mib
  * MiB, or one write when it is larger alone: a submit over that waits for the
  * host, and the virtual clock does not move in the wait.
+ * Host AIO: use aio=threads, the default. With aio=native or aio=io_uring QEMU
+ * can hold a host request back until the device has read its whole queue, so a
+ * wait in a submit (for the copy limit or an overlap) can wait for ever. The
+ * model does not check this.
  * Not modelled: the host puts the data of a read into guest memory when the
  * host read ends, which is before the completion in virtual time. A guest that
  * looks at the buffer of a read before its completion sees host timing.

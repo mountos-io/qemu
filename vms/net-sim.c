@@ -665,6 +665,9 @@ static void state_change(void *opaque, bool running, RunState state)
  * order of their arm. With no stop, each timer that a device holds at the start
  * of a slice was armed before the barrier of that slice. A device arms its kept
  * timers again at a start (and at a load), so the barrier goes behind them here.
+ * Limit: a timer that fires at a slice end after the barrier, and arms itself
+ * again for exactly the next slice end (its period is the slice length), is
+ * behind the next barrier with no stop, and in front of it after a stop.
  */
 static void start_late(void *opaque, bool running, RunState state)
 {

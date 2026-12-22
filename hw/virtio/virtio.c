@@ -4022,6 +4022,11 @@ void virtio_queue_set_signalled_used(VirtIODevice *vdev, int n, uint16_t used,
     vdev->vq[n].signalled_used_valid = valid;
 }
 
+void virtio_queue_load_notification(VirtIODevice *vdev, int n, bool enable)
+{
+    vdev->vq[n].notification = enable;
+}
+
 VirtQueue *virtio_get_queue(VirtIODevice *vdev, int n)
 {
     return vdev->vq + n;

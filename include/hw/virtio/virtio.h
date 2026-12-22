@@ -556,6 +556,8 @@ void virtio_queue_invalidate_signalled_used(VirtIODevice *vdev, int n);
 bool virtio_queue_get_signalled_used(VirtIODevice *vdev, int n, uint16_t *used);
 void virtio_queue_set_signalled_used(VirtIODevice *vdev, int n, uint16_t used,
                                      bool valid);
+/* Sets what virtio_queue_get_notification gives, with no write to the ring. */
+void virtio_queue_load_notification(VirtIODevice *vdev, int n, bool enable);
 void virtio_queue_update_used_idx(VirtIODevice *vdev, int n);
 VirtQueue *virtio_get_queue(VirtIODevice *vdev, int n);
 uint16_t virtio_get_queue_index(VirtQueue *vq);

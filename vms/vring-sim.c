@@ -1,5 +1,5 @@
 /*
- * Interrupt state of the virtio queues in a snapshot. See vring-sim.h.
+ * State of the virtio queues in a snapshot. See vring-sim.h.
  *
  * This work is licensed under the terms of the GNU GPL, version 2 or later.
  */
@@ -30,8 +30,8 @@ static gint path_cmp(gconstpointer a, gconstpointer b)
 
 /*
  * Record: count u32, per device in path order the path (u32 length and bytes)
- * and the queue count u32, then per queue signalled_used u16 and
- * signalled_used_valid u8. The queues in use are the first ones of a device.
+ * and the queue count u32, then per queue signalled_used u16,
+ * signalled_used_valid u8 and notification u8. The queues in use are the first ones of a device.
  */
 static bool vring_save(QEMUFile *f, void *pv, size_t size,
                        const VMStateField *field, JSONWriter *vmdesc,
@@ -56,6 +56,8 @@ static bool vring_save(QEMUFile *f, void *pv, size_t size,
 
             qemu_put_be16(f, used);
             qemu_put_byte(f, valid);
+            qemu_put_byte(f, virtio_queue_get_notification(
+                                 virtio_get_queue(vdev, q)));
         }
     }
     return true;
@@ -88,6 +90,8 @@ static bool vring_load(QEMUFile *f, void *pv, size_t size,
             bool valid = qemu_get_byte(f);
 
             virtio_queue_set_signalled_used(VIRTIO_DEVICE(obj), q, used, valid);
+            virtio_queue_load_notification(VIRTIO_DEVICE(obj), q,
+                                           qemu_get_byte(f));
         }
     }
     return true;
